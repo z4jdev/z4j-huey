@@ -1,8 +1,8 @@
 # z4j-huey
 
-[![PyPI version](https://img.shields.io/pypi/v/z4j-huey.svg?v=1.4.0)](https://pypi.org/project/z4j-huey/)
-[![Python](https://img.shields.io/pypi/pyversions/z4j-huey.svg?v=1.4.0)](https://pypi.org/project/z4j-huey/)
-[![License](https://img.shields.io/pypi/l/z4j-huey.svg?v=1.4.0)](https://github.com/z4jdev/z4j-huey/blob/main/LICENSE)
+[![PyPI version](https://img.shields.io/pypi/v/z4j-huey.svg?v=1.6.7)](https://pypi.org/project/z4j-huey/)
+[![Python](https://img.shields.io/pypi/pyversions/z4j-huey.svg?v=1.6.7)](https://pypi.org/project/z4j-huey/)
+[![License](https://img.shields.io/pypi/l/z4j-huey.svg?v=1.6.7)](https://github.com/z4jdev/z4j-huey/blob/main/LICENSE)
 
 The Huey engine adapter for [z4j](https://z4j.com).
 
@@ -21,8 +21,13 @@ with z4j-hueyperiodic to surface `@periodic_task` schedules.
 | Purge queue | with confirm-token guard |
 | Reconcile task | via Huey's storage introspection |
 
-Supports Huey 2.x and 3.x. Works with the redis, sqlite, and in-memory
-storage backends.
+## Compatibility
+
+- Huey 2.4+ and <3 (capped below the Huey 3.0 breaking-major)
+- Storage backends: redis, sqlite, in-memory
+- Python 3.10+
+
+Full per-adapter matrix at <https://z4j.dev/reference/compatibility/>.
 
 ## Install
 

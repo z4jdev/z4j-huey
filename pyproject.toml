@@ -1,9 +1,9 @@
 [project]
 name = "z4j-huey"
-version = "1.6.0"
+version = "1.6.7"
 description = "z4j Huey queue engine adapter (Apache 2.0)"
 readme = "README.md"
-requires-python = ">=3.11"
+requires-python = ">=3.10"
 license = { text = "Apache-2.0" }
 authors = [{ name = "z4j contributors" }]
 keywords = ["z4j", "huey", "redis", "sqlite", "task", "queue"]
@@ -13,6 +13,7 @@ classifiers = [
     "Intended Audience :: Developers",
     "License :: OSI Approved :: Apache Software License",
     "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3.10",
     "Programming Language :: Python :: 3.11",
     "Programming Language :: Python :: 3.12",
     "Programming Language :: Python :: 3.13",
@@ -22,7 +23,13 @@ classifiers = [
 ]
 dependencies = [
     "z4j-core>=1.4.0,<2",
-    "huey>=2.5,<3",
+    # Huey compatibility policy: operator-chosen primary, wide range.
+    # Adapter is duck-typed against huey.api.Task / TaskWrapper plus
+    # the @huey.signal decorator. @huey.signal landed in 2.0;
+    # SIGNAL_CANCELED / SIGNAL_INTERRUPTED require 2.4+. 2.4 captures
+    # the small but real Huey 2.4 LTS install base; ``<3`` retains
+    # the existing future-3.x cap.
+    "huey>=2.4,<3",
 ]
 
 [project.scripts]
