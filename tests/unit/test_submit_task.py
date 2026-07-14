@@ -18,9 +18,8 @@ import pytest
 
 pytest.importorskip("huey")
 
-from huey import MemoryHuey  # noqa: E402
-
-from z4j_huey import HueyEngineAdapter  # noqa: E402
+from huey import MemoryHuey
+from z4j_huey import HueyEngineAdapter
 
 
 @pytest.fixture
@@ -57,7 +56,9 @@ class TestSubmitTask:
         assert "submit_task" in adapter.capabilities()
 
     async def test_known_task_enqueues_and_returns_id(
-        self, adapter, huey,
+        self,
+        adapter,
+        huey,
     ) -> None:
         name = _registered_name(huey, ".send_email")
         result = await adapter.submit_task(
@@ -88,7 +89,9 @@ class TestSubmitTask:
         assert result.status == "success"
 
     async def test_broker_failure_returns_failed(
-        self, adapter, huey,
+        self,
+        adapter,
+        huey,
     ) -> None:
         """If ``huey.enqueue`` raises (e.g. broker network blip), the
         adapter returns a clean failed CommandResult instead of
@@ -109,7 +112,9 @@ class TestSubmitTask:
         assert "redis unreachable" in (result.error or "")
 
     async def test_eta_passed_through_as_datetime(
-        self, adapter, huey,
+        self,
+        adapter,
+        huey,
     ) -> None:
         """``eta`` (epoch seconds) is converted to a tz-aware datetime
         for Huey's Task constructor. Without this z4j-scheduler's

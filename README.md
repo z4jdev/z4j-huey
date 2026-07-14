@@ -1,8 +1,8 @@
 # z4j-huey
 
-[![PyPI version](https://img.shields.io/pypi/v/z4j-huey.svg?v=1.6.7)](https://pypi.org/project/z4j-huey/)
-[![Python](https://img.shields.io/pypi/pyversions/z4j-huey.svg?v=1.6.7)](https://pypi.org/project/z4j-huey/)
-[![License](https://img.shields.io/pypi/l/z4j-huey.svg?v=1.6.7)](https://github.com/z4jdev/z4j-huey/blob/main/LICENSE)
+[![PyPI version](https://img.shields.io/pypi/v/z4j-huey.svg?v=1.7.0)](https://pypi.org/project/z4j-huey/)
+[![Python](https://img.shields.io/pypi/pyversions/z4j-huey.svg?v=1.7.0)](https://pypi.org/project/z4j-huey/)
+[![License](https://img.shields.io/pypi/l/z4j-huey.svg?v=1.7.0)](https://github.com/z4jdev/z4j-huey/blob/main/LICENSE)
 
 The Huey engine adapter for [z4j](https://z4j.com).
 
@@ -15,17 +15,20 @@ with z4j-hueyperiodic to surface `@periodic_task` schedules.
 | Capability | Notes |
 |---|---|
 | Task lifecycle events | enqueued, started, succeeded, failed, retried, revoked |
-| Task discovery | runtime registry merge + static scan |
+| Task discovery | Huey's in-process task registry |
 | Submit / retry / cancel | direct against the Huey instance |
-| Bulk retry | filter-driven; re-enqueues matching tasks |
-| Purge queue | with confirm-token guard |
-| Reconcile task | via Huey's storage introspection |
+| Reconcile task | probes Huey's result store; absence reports honest `unknown` |
+
+Not supported (Huey's storage model can't back them faithfully, so
+the adapter declines the capability instead of faking it): bulk
+retry, queue purge, dead-letter requeue, worker restart, rate
+limiting.
 
 ## Compatibility
 
 - Huey 2.4+ and <3 (capped below the Huey 3.0 breaking-major)
 - Storage backends: redis, sqlite, in-memory
-- Python 3.10+
+- Python 3.11+
 
 Full per-adapter matrix at <https://z4j.dev/reference/compatibility/>.
 

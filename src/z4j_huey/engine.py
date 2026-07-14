@@ -4,13 +4,15 @@ Implements :class:`z4j_core.protocols.QueueEngineAdapter` on top of
 any ``huey.api.Huey`` instance. Wires up:
 
 - Discovery via ``huey._registry`` (the in-process task registry).
-- ``get_task`` + ``reconcile_task`` via Huey's result store.
+- ``reconcile_task`` via Huey's result store (``get_task`` defers
+  to the brain's authoritative row, as in the Celery/RQ adapters).
 - ``retry_task`` via re-enqueue with the original signature.
 - ``cancel_task`` via Huey's revoke API.
 
-v0 scope: discovery + per-task actions + reconciliation. Event
-streaming, bulk operations, and restart/rate-limit are deferred to
-v1.1 (see ``capabilities.py`` for honest non-support).
+Scope: lifecycle events + discovery + per-task actions +
+reconciliation. Bulk operations and restart/rate-limit are not
+supported by Huey's storage/consumer model (see ``capabilities.py``
+for honest non-support).
 """
 
 from __future__ import annotations
@@ -69,7 +71,8 @@ class HueyEngineAdapter:
         self._loop: asyncio.AbstractEventLoop | None = None
 
     def connect_signals(
-        self, loop: asyncio.AbstractEventLoop | None = None,
+        self,
+        loop: asyncio.AbstractEventLoop | None = None,
     ) -> None:
         """Install ``huey.signals`` capture handlers.
 
@@ -102,7 +105,7 @@ class HueyEngineAdapter:
             return
         try:
             self._capture.uninstall()
-        except Exception:  # noqa: BLE001
+        except Exception:
             logger.exception("z4j-huey: signal uninstall failed")
         self._capture = None
 
@@ -112,7 +115,7 @@ class HueyEngineAdapter:
 
     async def discover_tasks(
         self,
-        hints: DiscoveryHints | None = None,  # noqa: ARG002
+        hints: DiscoveryHints | None = None,
     ) -> list[TaskDefinition]:
         """Return every task registered with this Huey instance.
 
@@ -178,79 +181,74 @@ class HueyEngineAdapter:
         return []
 
     async def get_task(self, task_id: str) -> Task | None:
-        """Best-effort: read the result store for ``task_id``.
+        """v1: the brain's own Postgres is the authoritative view of
+        task state - same convention as the Celery and RQ adapters.
 
-        Huey's result store keys by task ``id``. A pending task
-        has no entry yet; a completed task has its return value
-        (or exception) under that key.
+        The ``Task`` model wants brain-side fields (id, project_id,
+        created_at/updated_at) the agent can't mint, and ``Z4JModel``
+        is strict, so ANY agent-side construction fails validation:
+        the pre-fix code here raised ``ValidationError`` whenever a
+        result existed and, worse, treated a stored None (from
+        ``Huey(store_none=True)``) as "no result" via the ambiguous
+        ``huey.get(id, peek=True)`` probe (audit R3-M3). State probes
+        belong to :meth:`reconcile_task`, which resolves that
+        ambiguity at the storage layer.
         """
-        result_store = getattr(self.huey, "result_store", None) or self.huey
-        try:
-            raw = result_store.peek_data(task_id)
-        except Exception:  # noqa: BLE001
-            return None
-        if raw is None:
-            return None
-        # Best-effort state inference: if peek returned bytes / dict,
-        # the task has finished. Detailed state requires the lifecycle
-        # signals planned for v1.1.
-        return Task(
-            engine=self.name,
-            task_id=task_id,
-            name="",
-            state="success",
-        )
+        return None
 
     async def reconcile_task(self, task_id: str) -> CommandResult:
         """Probe Huey's result store for the authoritative state.
 
         Returns a CommandResult whose ``result`` carries
-        ``engine_state`` ∈ {pending, success, failure, unknown}.
-        Huey's result store doesn't distinguish "started" from
-        "pending" - both surface as "no result yet" - so we map
-        absence to ``"pending"`` and presence to ``"success"`` /
-        ``"failure"`` based on whether the stored value is an
-        exception.
+        ``engine_state`` ∈ {success, failure, unknown}. Key PRESENCE
+        maps to ``"success"`` / ``"failure"`` based on whether the
+        stored value is an exception; key ABSENCE proves nothing (the
+        task may be pending, started, its result already consumed by
+        the app, TTL-evicted, or a ``store_none=False`` success that
+        returned None) so absence maps to ``"unknown"`` and the brain
+        leaves its own snapshot alone.
         """
-        result_store = getattr(self.huey, "result_store", None) or self.huey
+        # Probe the STORAGE layer, not ``huey.get(id, peek=True)``: get()
+        # collapses key-absence and a stored None into the same ``None``
+        # return, so with ``Huey(store_none=True)`` a task that SUCCEEDED
+        # returning None reconciled as non-terminal forever (audit R3-M3;
+        # the earlier get(peek=True) form was itself the fleet-sweep B3
+        # fix for the phantom ``self.huey.peek_data`` AttributeError).
+        # ``huey.get_raw(id, peek=True)`` is ``storage.peek_data(id)`` -
+        # stable across 2.x/3.x - and returns the ``EmptyData`` sentinel
+        # on key absence vs serialized bytes for ANY stored value
+        # (including None), without consuming the result.
+        from huey.api import Error
+        from huey.constants import EmptyData
+
         try:
-            raw = result_store.peek_data(task_id)
-        except Exception:  # noqa: BLE001
-            return CommandResult(
-                status="success",
-                result={
-                    "task_id": task_id,
-                    "engine_state": "unknown",
-                    "finished_at": None,
-                    "exception": None,
-                },
-            )
+            raw = self.huey.get_raw(task_id, peek=True)
+            value = None if raw is EmptyData else self.huey.serializer.deserialize(raw)
+        except Exception:
+            # Storage unreachable or payload undeserializable - either way
+            # the backend cannot prove state.
+            raw, value = EmptyData, None
 
-        if raw is None:
-            return CommandResult(
-                status="success",
-                result={
-                    "task_id": task_id,
-                    "engine_state": "pending",
-                    "finished_at": None,
-                    "exception": None,
-                },
-            )
+        if raw is EmptyData:
+            # Absence != pending: reporting "pending" here would make the
+            # brain rewrite a possibly-terminal task row, while "unknown"
+            # is the protocol's leave-state-alone answer (see
+            # ``z4j_core.protocols.queue_engine.QueueEngineAdapter``).
+            engine_state, exception = "unknown", None
+        elif isinstance(value, Error):
+            engine_state = "failure"
+            meta = getattr(value, "metadata", None) or {}
+            exception = str(meta.get("error")) if meta.get("error") else "task failed"
+        else:
+            engine_state, exception = "success", None
 
-        # Huey stores either the return value or an exception. The
-        # serializer is huey.serializer; rather than depend on it
-        # here, sniff the type - exceptions show up as instances of
-        # ``BaseException`` once deserialized by the consumer, but
-        # the result store stores them serialized. We treat any
-        # non-None presence as "success" for v1; v1.1 will deserialize
-        # and properly distinguish.
         return CommandResult(
             status="success",
             result={
                 "task_id": task_id,
-                "engine_state": "success",
+                "engine_state": engine_state,
                 "finished_at": None,
-                "exception": None,
+                "exception": exception,
             },
         )
 
@@ -264,7 +262,7 @@ class HueyEngineAdapter:
         *,
         args: tuple[Any, ...] = (),
         kwargs: dict[str, Any] | None = None,
-        queue: str | None = None,  # noqa: ARG002 - Huey is single-queue
+        queue: str | None = None,
         eta: float | None = None,
         priority: int | None = None,
     ) -> CommandResult:
@@ -319,7 +317,7 @@ class HueyEngineAdapter:
             task_instance = callable_obj(**init_kwargs)
             self.huey.enqueue(task_instance)
             new_id = getattr(task_instance, "id", None)
-        except Exception as exc:  # noqa: BLE001
+        except Exception as exc:
             return CommandResult(status="failed", error=str(exc))
         return CommandResult(
             status="success",
@@ -333,7 +331,7 @@ class HueyEngineAdapter:
         override_args: tuple[Any, ...] | None = None,
         override_kwargs: dict[str, Any] | None = None,
         eta: float | None = None,
-        priority: int | None = None,  # noqa: ARG002
+        priority: int | None = None,
     ) -> CommandResult:
         """Re-enqueue a task by id.
 
@@ -379,18 +377,31 @@ class HueyEngineAdapter:
         if not _is_huey_task_entry(callable_obj):
             return CommandResult(
                 status="failed",
-                error=(
-                    f"registry entry for {task_name!r} is not a Huey "
-                    "task (refusing to invoke)"
-                ),
+                error=(f"registry entry for {task_name!r} is not a Huey task (refusing to invoke)"),
             )
 
+        # Mirror submit_task: the registry stores the Task SUBCLASS, so
+        # calling ``callable_obj(*args, **kwargs)`` merely CONSTRUCTS a Task
+        # (interpreting the args as Task.__init__ params) and never puts
+        # anything on the broker -- a silent-success where the operator
+        # thinks the retry fired but nothing ran. Instantiate with
+        # ``args=/kwargs=`` then ``huey.enqueue`` so a real broker item
+        # appears (Codex fleet-sweep B3).
         try:
-            result = callable_obj(
-                *(override_args or ()), **(override_kwargs or {}),
-            )
-            new_id = getattr(result, "id", None)
-        except Exception as exc:  # noqa: BLE001
+            init_kwargs: dict[str, Any] = {
+                "args": tuple(override_args or ()),
+                "kwargs": dict(override_kwargs or {}),
+            }
+            if eta is not None:
+                from datetime import UTC, datetime
+
+                init_kwargs["eta"] = datetime.fromtimestamp(eta, tz=UTC)
+            if priority is not None:
+                init_kwargs["priority"] = priority
+            task_instance = callable_obj(**init_kwargs)
+            self.huey.enqueue(task_instance)
+            new_id = getattr(task_instance, "id", None)
+        except Exception as exc:
             return CommandResult(status="failed", error=str(exc))
         return CommandResult(
             status="success",
@@ -405,7 +416,7 @@ class HueyEngineAdapter:
         """
         try:
             self.huey.revoke_by_id(task_id)
-        except Exception as exc:  # noqa: BLE001
+        except Exception as exc:
             return CommandResult(status="failed", error=str(exc))
         return CommandResult(
             status="success",
@@ -413,26 +424,29 @@ class HueyEngineAdapter:
         )
 
     async def bulk_retry(
-        self, filter: dict[str, Any], *, max: int = 1000,  # noqa: A002, ARG002
+        self,
+        filter: dict[str, Any],  # noqa: A002  public bulk_retry signature
+        *,
+        max: int = 1000,  # noqa: A002  public bulk_retry signature
     ) -> CommandResult:
         return CommandResult(
             status="failed",
-            error="bulk_retry not implemented in z4j-huey v1",
+            error="bulk_retry is not supported by the Huey adapter (Huey storage cannot enumerate completed tasks by filter)",
         )
 
     async def purge_queue(
         self,
-        queue_name: str,  # noqa: ARG002
+        queue_name: str,
         *,
-        confirm_token: str | None = None,  # noqa: ARG002
-        force: bool = False,  # noqa: ARG002
+        confirm_token: str | None = None,
+        force: bool = False,
     ) -> CommandResult:
         return CommandResult(
             status="failed",
-            error="purge_queue not implemented in z4j-huey v1",
+            error="purge_queue is not supported by the Huey adapter (huey.flush() would nuke the whole instance, not one queue)",
         )
 
-    async def requeue_dead_letter(self, task_id: str) -> CommandResult:  # noqa: ARG002
+    async def requeue_dead_letter(self, task_id: str) -> CommandResult:
         return CommandResult(
             status="failed",
             error="huey has no dead-letter concept",
@@ -440,17 +454,17 @@ class HueyEngineAdapter:
 
     async def rate_limit(
         self,
-        task_name: str,  # noqa: ARG002
-        rate: str,  # noqa: ARG002
+        task_name: str,
+        rate: str,
         *,
-        worker_name: str | None = None,  # noqa: ARG002
+        worker_name: str | None = None,
     ) -> CommandResult:
         return CommandResult(
             status="failed",
             error="rate_limit not supported by huey",
         )
 
-    async def restart_worker(self, worker_id: str) -> CommandResult:  # noqa: ARG002
+    async def restart_worker(self, worker_id: str) -> CommandResult:
         return CommandResult(
             status="failed",
             error="huey consumers expose no remote restart",
@@ -482,9 +496,9 @@ def _is_huey_task_entry(obj: Any) -> bool:
         return True
     # 2.x path: instance of TaskWrapper
     try:
-        from huey.api import TaskWrapper as _TW
+        from huey.api import TaskWrapper as _TaskWrapper
 
-        if isinstance(obj, _TW):
+        if isinstance(obj, _TaskWrapper):
             return True
     except (ImportError, AttributeError):
         pass

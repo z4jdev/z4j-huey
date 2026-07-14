@@ -8,12 +8,10 @@ import pytest
 
 pytest.importorskip("huey")
 
-from huey import MemoryHuey  # noqa: E402
-
-from z4j_core.models.event import EventKind  # noqa: E402
-
-from z4j_huey import HueyEngineAdapter  # noqa: E402
-from z4j_huey.events import install as install_capture  # noqa: E402
+from huey import MemoryHuey
+from z4j_core.models.event import EventKind
+from z4j_huey import HueyEngineAdapter
+from z4j_huey.events import install as install_capture
 
 
 @pytest.fixture
@@ -74,14 +72,38 @@ async def test_uninstall_is_idempotent(huey):
 
 
 @pytest.mark.asyncio
+async def test_uninstall_actually_removes_handlers(huey, add_task):
+    # REGRESSION (fleet-sweep B3): uninstall poked a nonexistent
+    # ``_signal._signals`` dict and removed NOTHING, so signal handlers
+    # leaked -- events kept firing after teardown and a reconnect
+    # accumulated duplicates. Assert teardown truly disconnects.
+    queue: asyncio.Queue = asyncio.Queue(maxsize=100)
+    loop = asyncio.get_running_loop()
+    capture = install_capture(huey=huey, queue=queue, loop=loop)
+    add_task(1, 2)
+    await asyncio.sleep(0.05)
+    assert not queue.empty(), "install should have captured events"
+    while not queue.empty():
+        queue.get_nowait()
+
+    capture.uninstall()
+    add_task(3, 4)
+    await asyncio.sleep(0.05)
+    assert queue.empty(), "uninstall left handlers connected (signal leak)"
+
+
+@pytest.mark.asyncio
 async def test_engine_connect_signals_round_trip(huey, add_task):
     adapter = HueyEngineAdapter(huey=huey)
     adapter.connect_signals(asyncio.get_running_loop())
     add_task(3, 4)
     await asyncio.sleep(0.05)
+
     async def _take_one():
         async for evt in adapter.subscribe_events():
             return evt
+        return None
+
     evt = await asyncio.wait_for(_take_one(), timeout=1.0)
     assert evt.engine == "huey"
     adapter.disconnect_signals()

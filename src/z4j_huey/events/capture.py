@@ -27,6 +27,7 @@ Mapping (huey.signals.SIGNAL_X → z4j EventKind):
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import logging
 from datetime import UTC, datetime
 from typing import Any
@@ -46,7 +47,7 @@ class HueyEventCapture:
     loop via ``call_soon_threadsafe``.
     """
 
-    __slots__ = ("queue", "_loop", "_redaction", "_huey", "_handlers")
+    __slots__ = ("_handlers", "_huey", "_loop", "_redaction", "queue")
 
     def __init__(
         self,
@@ -70,17 +71,17 @@ class HueyEventCapture:
         # so the code stays compatible across huey versions that add or
         # drop signal kinds. Unknown names are skipped silently.
         wanted = {
-            "SIGNAL_ENQUEUED":    EventKind.TASK_RECEIVED,
-            "SIGNAL_SCHEDULED":   EventKind.TASK_RECEIVED,
-            "SIGNAL_EXECUTING":   EventKind.TASK_STARTED,
-            "SIGNAL_COMPLETE":    EventKind.TASK_SUCCEEDED,
-            "SIGNAL_ERROR":       EventKind.TASK_FAILED,
-            "SIGNAL_RETRYING":    EventKind.TASK_RETRIED,
-            "SIGNAL_REVOKED":     EventKind.TASK_REVOKED,
-            "SIGNAL_CANCELED":    EventKind.TASK_REVOKED,
+            "SIGNAL_ENQUEUED": EventKind.TASK_RECEIVED,
+            "SIGNAL_SCHEDULED": EventKind.TASK_RECEIVED,
+            "SIGNAL_EXECUTING": EventKind.TASK_STARTED,
+            "SIGNAL_COMPLETE": EventKind.TASK_SUCCEEDED,
+            "SIGNAL_ERROR": EventKind.TASK_FAILED,
+            "SIGNAL_RETRYING": EventKind.TASK_RETRIED,
+            "SIGNAL_REVOKED": EventKind.TASK_REVOKED,
+            "SIGNAL_CANCELED": EventKind.TASK_REVOKED,
             "SIGNAL_INTERRUPTED": EventKind.TASK_FAILED,
-            "SIGNAL_EXPIRED":     EventKind.TASK_FAILED,
-            "SIGNAL_LOCKED":      EventKind.TASK_FAILED,
+            "SIGNAL_EXPIRED": EventKind.TASK_FAILED,
+            "SIGNAL_LOCKED": EventKind.TASK_FAILED,
         }
         mapping = {
             sig: ek
@@ -96,22 +97,22 @@ class HueyEventCapture:
             self._handlers.append((signal_kind, handler))
 
     def uninstall(self) -> None:
-        """Remove every handler we registered."""
-        # Huey's signal infrastructure is dict-of-list keyed by
-        # signal kind. Defensive lookup so a future shape change
-        # doesn't crash the agent on shutdown.
-        sigs = getattr(self._huey, "_signal", None)
-        if sigs is None:
-            return
-        registry = getattr(sigs, "_signals", None)
-        if registry is None:
-            return
-        for signal_kind, handler in self._handlers:
-            for_kind = registry.get(signal_kind, [])
-            try:
-                for_kind.remove(handler)
-            except ValueError:
-                pass
+        """Remove every handler we registered via Huey's PUBLIC
+        ``Signal.disconnect(receiver, *signals)`` API.
+
+        The pre-fix code poked a nonexistent ``_signal._signals`` dict
+        (Huey's Signal has no such attribute) and silently removed nothing,
+        so handlers leaked: a connect -> disconnect -> reconnect cycle (which
+        ``install`` triggers via ``connect_signals`` calling this first for
+        idempotency) ACCUMULATED duplicate handlers -> duplicate events and
+        unbounded growth (Codex fleet-sweep B3).
+        """
+        sig = getattr(self._huey, "_signal", None)
+        disconnect = getattr(sig, "disconnect", None)
+        if disconnect is not None:
+            for signal_kind, handler in self._handlers:
+                with contextlib.suppress(Exception):
+                    disconnect(handler, signal_kind)
         self._handlers.clear()
 
     def _make_handler(self, signal_kind: str, event_kind: EventKind):
@@ -120,29 +121,35 @@ class HueyEventCapture:
         def _handler(_signal: str, task: Any, exc: Exception | None = None) -> None:
             try:
                 evt = capture._build_event(event_kind, task, exc)
-            except Exception:  # noqa: BLE001
+            except Exception:
                 logger.exception("z4j-huey: failed to build event")
                 return
             try:
                 capture._loop.call_soon_threadsafe(
-                    capture.queue.put_nowait, evt,
+                    capture.queue.put_nowait,
+                    evt,
                 )
             except RuntimeError:
                 # Loop already closed - drop silently. The host
                 # process is shutting down.
                 logger.debug(
-                    "z4j-huey: event loop closed; dropping %s", signal_kind,
+                    "z4j-huey: event loop closed; dropping %s",
+                    signal_kind,
                 )
             except asyncio.QueueFull:
                 logger.warning(
                     "z4j-huey: event queue full; dropping %s for %s",
-                    signal_kind, getattr(task, "id", "?"),
+                    signal_kind,
+                    getattr(task, "id", "?"),
                 )
 
         return _handler
 
     def _build_event(
-        self, kind: EventKind, task: Any, exc: Exception | None,
+        self,
+        kind: EventKind,
+        task: Any,
+        exc: Exception | None,
     ) -> Event:
         now = datetime.now(UTC)
         task_id = str(getattr(task, "id", "") or "")
@@ -161,14 +168,14 @@ class HueyEventCapture:
                 try:
                     args = self._redaction.redact_args(args)
                     kwargs = self._redaction.redact_kwargs(kwargs)
-                except Exception:  # noqa: BLE001
+                except Exception:
                     args, kwargs = [], {}
             data["args"] = list(args)
             data["kwargs"] = kwargs
         return Event(
             id=uuid4(),
             project_id=uuid4(),  # placeholder; brain re-stamps from agent
-            agent_id=uuid4(),    # placeholder; brain re-stamps from session
+            agent_id=uuid4(),  # placeholder; brain re-stamps from session
             engine=ENGINE_NAME,
             task_id=task_id,
             kind=kind,
@@ -188,7 +195,10 @@ def install(
     the caller can ``uninstall()`` on agent shutdown.
     """
     capture = HueyEventCapture(
-        queue=queue, loop=loop, huey=huey, redaction=redaction,
+        queue=queue,
+        loop=loop,
+        huey=huey,
+        redaction=redaction,
     )
     capture.install()
     return capture

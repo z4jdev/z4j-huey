@@ -14,7 +14,7 @@ DEFAULT_CAPABILITIES: frozenset[str] = frozenset(
 Honest absences (NOT in this set):
 
 - ``bulk_retry`` - Huey's storage layer doesn't enumerate completed
-  jobs by filter; deferred to v1.1.
+  jobs by filter, so a faithful implementation isn't possible.
 - ``purge_queue`` - same; ``huey.flush()`` exists but only nukes
   the entire instance, not one queue.
 - ``requeue_dead_letter`` - Huey has no DLQ concept.

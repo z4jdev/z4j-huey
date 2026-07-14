@@ -6,13 +6,14 @@ cancel_task, retry_task error path, capability honesty.
 
 from __future__ import annotations
 
+import contextlib
+
 import pytest
 
 pytest.importorskip("huey")
 
-from huey import MemoryHuey  # noqa: E402
-
-from z4j_huey import HueyEngineAdapter  # noqa: E402
+from huey import MemoryHuey
+from z4j_huey import HueyEngineAdapter
 
 
 @pytest.fixture
@@ -33,6 +34,26 @@ def huey():
 @pytest.fixture
 def adapter(huey):
     return HueyEngineAdapter(huey=huey)
+
+
+@pytest.fixture
+def huey_store_none():
+    # store_none=True persists a successful None return in the result
+    # store - the configuration audit R3-M3 reproduced against.
+    inst = MemoryHuey("test-none", immediate=False, store_none=True)
+
+    @inst.task()
+    def noop():
+        return None
+
+    return inst
+
+
+def _registered_name(huey, suffix: str) -> str:
+    keys = list(huey._registry._registry.keys())
+    matches = [k for k in keys if k.endswith(suffix)]
+    assert matches, f"no registered task ends with {suffix!r}; have {keys}"
+    return matches[0]
 
 
 @pytest.mark.asyncio
@@ -73,10 +94,105 @@ async def test_list_workers_empty(adapter):
 async def test_reconcile_unknown_task_returns_safe_state(adapter):
     res = await adapter.reconcile_task("nonexistent-id")
     assert res.status == "success"
-    # Either "pending" (no result yet) or "unknown" (result store
-    # doesn't expose peek_data on this Huey backend) is correct -
-    # both let the brain leave its own state untouched.
-    assert res.result["engine_state"] in ("pending", "unknown")
+    # Key absence proves nothing (pending, started, result consumed by the
+    # app, TTL-evicted, or a store_none=False success returning None), so
+    # the adapter reports "unknown" and the brain leaves its snapshot alone
+    # (audit R3-M3; the previous "pending" mapping actively rewrote
+    # possibly-terminal task rows).
+    assert res.result["engine_state"] == "unknown"
+
+
+@pytest.mark.asyncio
+async def test_retry_task_actually_enqueues_broker_item(adapter, huey):
+    # REGRESSION (fleet-sweep B3): the pre-fix retry constructed a Task but
+    # never enqueued -> status=success with a phantom id and NOTHING on the
+    # broker. Assert a real message lands.
+    name = _registered_name(huey, ".add")
+    assert huey.dequeue() is None  # broker empty to start
+    res = await adapter.retry_task(
+        "orig-id",
+        override_args=(3, 4),
+        override_kwargs={"__z4j_task_name__": name},
+    )
+    assert res.status == "success", res.error
+    assert res.result["new_task_id"] is not None
+    # The load-bearing assertion the old test lacked: a broker item exists.
+    assert huey.dequeue() is not None
+
+
+@pytest.mark.asyncio
+async def test_reconcile_distinguishes_success_and_failure(adapter, huey):
+    # REGRESSION (fleet-sweep B3): the broken peek_data path always returned
+    # "unknown"; get(peek=True) lets reconcile tell success from failure.
+    add_name = _registered_name(huey, ".add")
+    r = await adapter.submit_task(add_name, args=(2, 3))
+    tid = r.result["task_id"]
+    huey.execute(huey.dequeue())  # run -> stores result
+    rec = await adapter.reconcile_task(tid)
+    assert rec.result["engine_state"] == "success"
+    assert rec.result["exception"] is None
+
+    boom_name = _registered_name(huey, ".boom")
+    r2 = await adapter.submit_task(boom_name)
+    tid2 = r2.result["task_id"]
+    with contextlib.suppress(Exception):
+        huey.execute(huey.dequeue())  # raises + stores an Error result
+    rec2 = await adapter.reconcile_task(tid2)
+    assert rec2.result["engine_state"] == "failure"
+    assert rec2.result["exception"]  # carries the error text
+
+
+@pytest.mark.asyncio
+async def test_reconcile_stored_none_is_success(huey_store_none):
+    # REGRESSION (audit R3-M3): with store_none=True a task that SUCCEEDS
+    # returning None writes a real result-store entry, but get(peek=True)
+    # returns None for it - indistinguishable from key absence - so
+    # reconcile reported the task non-terminal forever. The storage-layer
+    # probe (get_raw / EmptyData) sees the stored None as presence.
+    adapter = HueyEngineAdapter(huey=huey_store_none)
+    name = _registered_name(huey_store_none, ".noop")
+    res = await adapter.submit_task(name)
+    tid = res.result["task_id"]
+    huey_store_none.execute(huey_store_none.dequeue())  # run -> stores None
+    # Preflight: the result KEY really exists (holding a serialized None).
+    assert huey_store_none.storage.has_data_for_key(tid)
+    rec = await adapter.reconcile_task(tid)
+    assert rec.status == "success"
+    assert rec.result["engine_state"] == "success"
+    assert rec.result["exception"] is None
+
+
+@pytest.mark.asyncio
+async def test_reconcile_probe_does_not_consume_result(huey_store_none):
+    # The probe must stay non-consuming: a second reconcile (and the app's
+    # own later result read) must still see the stored value.
+    adapter = HueyEngineAdapter(huey=huey_store_none)
+    name = _registered_name(huey_store_none, ".noop")
+    res = await adapter.submit_task(name)
+    tid = res.result["task_id"]
+    huey_store_none.execute(huey_store_none.dequeue())
+    first = await adapter.reconcile_task(tid)
+    second = await adapter.reconcile_task(tid)
+    assert first.result["engine_state"] == "success"
+    assert second.result["engine_state"] == "success"
+    # The result key survives both probes.
+    assert huey_store_none.storage.has_data_for_key(tid)
+
+
+@pytest.mark.asyncio
+async def test_get_task_defers_to_brain_without_raising(huey_store_none):
+    # get_task follows the Celery/RQ convention: the brain's row is
+    # authoritative and reconcile_task is the state-probe API. The pre-fix
+    # code constructed a ``Task`` missing brain-side required fields, so it
+    # raised ``ValidationError`` whenever a result existed (surfaced while
+    # fixing audit R3-M3). Both branches must return None, never raise.
+    adapter = HueyEngineAdapter(huey=huey_store_none)
+    name = _registered_name(huey_store_none, ".noop")
+    res = await adapter.submit_task(name)
+    tid = res.result["task_id"]
+    huey_store_none.execute(huey_store_none.dequeue())  # result key exists
+    assert await adapter.get_task(tid) is None
+    assert await adapter.get_task("nonexistent-id") is None
 
 
 @pytest.mark.asyncio

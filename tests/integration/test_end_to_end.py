@@ -17,6 +17,7 @@ otherwise the test stays in-memory.
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import os
 
 import pytest
@@ -26,9 +27,7 @@ pytest.importorskip("huey")
 pytestmark = pytest.mark.integration
 
 from huey import MemoryHuey, RedisHuey  # noqa: E402
-
 from z4j_core.models.event import EventKind  # noqa: E402
-
 from z4j_huey import HueyEngineAdapter  # noqa: E402
 
 
@@ -77,6 +76,22 @@ async def test_full_lifecycle_smoke(huey_with_tasks):
     boom_result = boom()
     assert boom_result is not None  # huey returns Task instance
 
+    # In Redis mode (immediate=False) the calls above only ENQUEUE --
+    # nothing executes without a consumer, so the execution-side
+    # signals (and TASK_SUCCEEDED / TASK_FAILED) would never fire and
+    # the assertions below could not pass. Drain-execute in-process:
+    # huey.execute() is what a consumer worker runs and it emits the
+    # same signals, so this exercises the real broker round-trip
+    # (enqueue -> Redis -> dequeue -> execute -> result store) without
+    # standing up a consumer process.
+    if not huey.immediate:
+        for _ in range(10):
+            pending = huey.dequeue()
+            if pending is None:
+                break
+            with contextlib.suppress(Exception):  # boom() raises by design
+                huey.execute(pending)
+
     # Drain captured events.
     await asyncio.sleep(0.05)
     kinds: list[EventKind] = []
@@ -93,7 +108,9 @@ async def test_full_lifecycle_smoke(huey_with_tasks):
     reconcile = await adapter.reconcile_task(submitted_id or "fake-id")
     assert reconcile.status == "success"
     assert reconcile.result["engine_state"] in {
-        "pending", "success", "unknown",
+        "pending",
+        "success",
+        "unknown",
     }
 
     adapter.disconnect_signals()

@@ -9,13 +9,11 @@ import pytest
 
 pytest.importorskip("huey")
 
-from huey import MemoryHuey  # noqa: E402
-
-from z4j_bare.buffer import BufferStore  # noqa: E402
-from z4j_bare.dispatcher import CommandDispatcher  # noqa: E402
-from z4j_core.transport.frames import CommandFrame, CommandPayload  # noqa: E402
-
-from z4j_huey import HueyEngineAdapter  # noqa: E402
+from huey import MemoryHuey
+from z4j_bare.buffer import BufferStore
+from z4j_bare.dispatcher import CommandDispatcher
+from z4j_core.transport.frames import CommandFrame, CommandPayload
+from z4j_huey import HueyEngineAdapter
 
 
 @pytest.fixture
@@ -38,7 +36,8 @@ def huey():
 
 @pytest.mark.asyncio
 async def test_schedule_fire_end_to_end_through_dispatcher(
-    huey, buf: BufferStore,
+    huey,
+    buf: BufferStore,
 ) -> None:
     engine = HueyEngineAdapter(huey=huey)
     dispatcher = CommandDispatcher(
@@ -47,9 +46,7 @@ async def test_schedule_fire_end_to_end_through_dispatcher(
         buffer=buf,
     )
 
-    name = next(
-        k for k in huey._registry._registry if k.endswith(".send_email")
-    )
+    name = next(k for k in huey._registry._registry if k.endswith(".send_email"))
 
     frame = CommandFrame(
         id="cmd_e2e_huey_01",
@@ -73,8 +70,6 @@ async def test_schedule_fire_end_to_end_through_dispatcher(
 
     results = [e for e in buf.drain(10) if e.kind == "command_result"]
     parsed = json.loads(results[0].payload.decode("utf-8"))
-    assert parsed["payload"]["status"] == "success", (
-        f"got {parsed['payload'].get('error')!r}"
-    )
+    assert parsed["payload"]["status"] == "success", f"got {parsed['payload'].get('error')!r}"
     assert parsed["payload"]["result"]["engine"] == "huey"
     assert parsed["payload"]["result"]["task_id"] is not None
