@@ -34,6 +34,13 @@ def huey():
     return inst
 
 
+def test_adapter_attests_safe_retry_contract_p1_1() -> None:
+    # P1-1: the dispatcher refuses a huey retry unless the loaded adapter
+    # attests it strips the smuggled control key and fails closed. This 1.7.1
+    # adapter must set the flag; a pre-1.7.1 adapter lacks it.
+    assert HueyEngineAdapter.safe_retry_by_reference is True
+
+
 @pytest.mark.asyncio
 async def test_schedule_fire_end_to_end_through_dispatcher(
     huey,

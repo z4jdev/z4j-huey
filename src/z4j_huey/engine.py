@@ -58,6 +58,14 @@ class HueyEngineAdapter:
     name: str = ENGINE_NAME
     protocol_version: str = PROTOCOL_VERSION
 
+    #: P1-1: attests this adapter implements the 1.7.1 safe-retry contract --
+    #: retry_task STRIPS the smuggled ``__z4j_task_name__`` control key from
+    #: override_kwargs and fails closed on an empty/absent override rather than
+    #: re-running with empty arguments (see retry_task below). The z4j-bare
+    #: dispatcher reads this flag to refuse a retry when paired with a pre-1.7.1
+    #: adapter that lacks it (and would mis-run the task).
+    safe_retry_by_reference: bool = True
+
     def __init__(
         self,
         *,
@@ -190,7 +198,7 @@ class HueyEngineAdapter:
         the pre-fix code here raised ``ValidationError`` whenever a
         result existed and, worse, treated a stored None (from
         ``Huey(store_none=True)``) as "no result" via the ambiguous
-        ``huey.get(id, peek=True)`` probe (audit R3-M3). State probes
+        ``huey.get(id, peek=True)`` probe. State probes
         belong to :meth:`reconcile_task`, which resolves that
         ambiguity at the storage layer.
         """
@@ -211,7 +219,7 @@ class HueyEngineAdapter:
         # Probe the STORAGE layer, not ``huey.get(id, peek=True)``: get()
         # collapses key-absence and a stored None into the same ``None``
         # return, so with ``Huey(store_none=True)`` a task that SUCCEEDED
-        # returning None reconciled as non-terminal forever (audit R3-M3;
+        # returning None reconciled as non-terminal forever (audit;
         # the earlier get(peek=True) form was itself the fleet-sweep B3
         # fix for the phantom ``self.huey.peek_data`` AttributeError).
         # ``huey.get_raw(id, peek=True)`` is ``storage.peek_data(id)`` -
@@ -341,13 +349,33 @@ class HueyEngineAdapter:
         override_args/kwargs are supplied; the brain's REST handler
         forwards original args from the Task row when it has them.
         """
+        # The bare dispatcher smuggles the brain-supplied task_name through
+        # override_kwargs["__z4j_task_name__"]. Extract it on a COPY BEFORE
+        # the no-override guard, then collapse an emptied dict back to None.
+        # Otherwise the control key alone reads as an operator override and
+        # bypasses the fail-closed guard, enqueueing with EMPTY args instead
+        # of refusing (1.7.1 H1) -- the brain stores the original args
+        # redacted and cannot replay them.
+        task_name = None
+        if override_kwargs is not None:
+            override_kwargs = dict(override_kwargs)
+            task_name = override_kwargs.pop("__z4j_task_name__", None)
+            if not override_kwargs:
+                override_kwargs = None
+
+        # H1: fail closed when NO override is supplied (the brain stores the
+        # original arguments redacted and cannot replay them). NOTE: the
+        # one-sided-override hardening (RH2) is deferred to the RH1 work, which
+        # removes the __z4j_task_name__ smuggling from override_kwargs; until
+        # then override_kwargs cannot cleanly distinguish "operator sent empty"
+        # from "operator sent nothing" on this control-key channel.
         if override_args is None and override_kwargs is None:
             return CommandResult(
                 status="failed",
                 error=(
                     "huey adapter requires override_args/kwargs to retry - "
-                    "the original signature isn't recoverable from the "
-                    "task id alone"
+                    "the original signature isn't recoverable from the task "
+                    "id alone (the brain stores task arguments redacted)"
                 ),
             )
 
@@ -355,7 +383,6 @@ class HueyEngineAdapter:
         # we can't enqueue. The brain's retry path forwards
         # ``parameters['task_name']`` for engines (like Huey) where
         # the callable lookup is name-based, not id-based.
-        task_name = (override_kwargs or {}).pop("__z4j_task_name__", None)
         registry = getattr(self.huey, "_registry", None)
         callable_obj = None
         if task_name and registry is not None:
@@ -386,7 +413,7 @@ class HueyEngineAdapter:
         # anything on the broker -- a silent-success where the operator
         # thinks the retry fired but nothing ran. Instantiate with
         # ``args=/kwargs=`` then ``huey.enqueue`` so a real broker item
-        # appears (Codex fleet-sweep B3).
+        # appears.
         try:
             init_kwargs: dict[str, Any] = {
                 "args": tuple(override_args or ()),

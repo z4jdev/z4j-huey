@@ -39,7 +39,7 @@ def adapter(huey):
 @pytest.fixture
 def huey_store_none():
     # store_none=True persists a successful None return in the result
-    # store - the configuration audit R3-M3 reproduced against.
+    # store - the configuration audit reproduced against.
     inst = MemoryHuey("test-none", immediate=False, store_none=True)
 
     @inst.task()
@@ -97,7 +97,7 @@ async def test_reconcile_unknown_task_returns_safe_state(adapter):
     # Key absence proves nothing (pending, started, result consumed by the
     # app, TTL-evicted, or a store_none=False success returning None), so
     # the adapter reports "unknown" and the brain leaves its snapshot alone
-    # (audit R3-M3; the previous "pending" mapping actively rewrote
+    # (audit; the previous "pending" mapping actively rewrote
     # possibly-terminal task rows).
     assert res.result["engine_state"] == "unknown"
 
@@ -118,6 +118,27 @@ async def test_retry_task_actually_enqueues_broker_item(adapter, huey):
     assert res.result["new_task_id"] is not None
     # The load-bearing assertion the old test lacked: a broker item exists.
     assert huey.dequeue() is not None
+
+
+@pytest.mark.asyncio
+async def test_retry_control_key_only_fails_closed_p1_1(adapter, huey):
+    # P1-1 contract -- the EXACT behavior the adapter's safe_retry_by_reference
+    # attestation vouches for: a by-reference retry whose only override_kwargs
+    # entry is the smuggled __z4j_task_name__ control key must FAIL CLOSED, not
+    # re-enqueue with empty args (the brain stores the original args redacted).
+    # The adapter pops the control key and collapses the emptied dict back to
+    # None so the no-override guard fires.
+    name = _registered_name(huey, ".add")
+    assert huey.dequeue() is None  # broker empty to start
+    res = await adapter.retry_task(
+        "orig-id",
+        override_args=None,
+        override_kwargs={"__z4j_task_name__": name},  # control key ONLY
+    )
+    assert res.status == "failed"
+    assert "override" in (res.error or "")
+    # NOTHING was enqueued -- no empty-argument re-run.
+    assert huey.dequeue() is None
 
 
 @pytest.mark.asyncio
@@ -144,7 +165,7 @@ async def test_reconcile_distinguishes_success_and_failure(adapter, huey):
 
 @pytest.mark.asyncio
 async def test_reconcile_stored_none_is_success(huey_store_none):
-    # REGRESSION (audit R3-M3): with store_none=True a task that SUCCEEDS
+    # REGRESSION: with store_none=True a task that SUCCEEDS
     # returning None writes a real result-store entry, but get(peek=True)
     # returns None for it - indistinguishable from key absence - so
     # reconcile reported the task non-terminal forever. The storage-layer
@@ -185,7 +206,7 @@ async def test_get_task_defers_to_brain_without_raising(huey_store_none):
     # authoritative and reconcile_task is the state-probe API. The pre-fix
     # code constructed a ``Task`` missing brain-side required fields, so it
     # raised ``ValidationError`` whenever a result existed (surfaced while
-    # fixing audit R3-M3). Both branches must return None, never raise.
+    # fixing audit). Both branches must return None, never raise.
     adapter = HueyEngineAdapter(huey=huey_store_none)
     name = _registered_name(huey_store_none, ".noop")
     res = await adapter.submit_task(name)

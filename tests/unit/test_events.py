@@ -107,3 +107,24 @@ async def test_engine_connect_signals_round_trip(huey, add_task):
     evt = await asyncio.wait_for(_take_one(), timeout=1.0)
     assert evt.engine == "huey"
     adapter.disconnect_signals()
+
+
+def test_locked_event_kind_retries_vs_terminal_rm1() -> None:
+    """RM1 + huey:44: SIGNAL_LOCKED emits NOTHING (None) when the task will retry
+    -- huey re-enqueues and fires SIGNAL_RETRYING (TASK_RETRIED) itself, so
+    emitting TASK_RETRIED here too would double-count the retry. With no retries
+    left it is the terminal TASK_REVOKED (closing the STARTED ghost). A static
+    SIGNAL_LOCKED -> TASK_REVOKED mapping would instead emit a post-terminal
+    revoked before the retry."""
+    from types import SimpleNamespace
+
+    from z4j_huey.events.capture import _locked_event_kind
+
+    # Retries remain -> emit nothing (SIGNAL_RETRYING owns the single retry).
+    assert _locked_event_kind(SimpleNamespace(retries=2)) is None
+    assert _locked_event_kind(SimpleNamespace(retries=1)) is None
+    # No retries -> terminal revoked.
+    assert _locked_event_kind(SimpleNamespace(retries=0)) == EventKind.TASK_REVOKED
+    # A missing / None retries attribute is treated as terminal.
+    assert _locked_event_kind(SimpleNamespace(retries=None)) == EventKind.TASK_REVOKED
+    assert _locked_event_kind(SimpleNamespace()) == EventKind.TASK_REVOKED

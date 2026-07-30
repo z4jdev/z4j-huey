@@ -41,6 +41,21 @@ logger = logging.getLogger("z4j.adapter.huey.events")
 ENGINE_NAME = "huey"
 
 
+def _locked_event_kind(task: Any) -> EventKind | None:
+    """RM1 + huey:44: map a contended ``@huey.lock_task`` (SIGNAL_LOCKED).
+
+    Terminal TASK_REVOKED ("did not run") ONLY when the task will NOT retry. When
+    retries remain, huey re-enqueues the task and fires SIGNAL_RETRYING itself
+    (-> TASK_RETRIED), so SIGNAL_LOCKED must emit NOTHING (return None): emitting
+    TASK_RETRIED here as well would DOUBLE-count the single retry (the brain
+    would see two retried transitions for one re-enqueue). Decided at fire time
+    from the live task's remaining ``retries``; a missing/None ``retries`` is
+    treated as 0 (terminal), matching huey's default.
+    """
+    retries = getattr(task, "retries", 0) or 0
+    return None if retries > 0 else EventKind.TASK_REVOKED
+
+
 class HueyEventCapture:
     """Holds the queue + the loop ref so signal handlers (which run
     on the consumer thread) can hop back to the agent's asyncio
@@ -81,7 +96,19 @@ class HueyEventCapture:
             "SIGNAL_CANCELED": EventKind.TASK_REVOKED,
             "SIGNAL_INTERRUPTED": EventKind.TASK_FAILED,
             "SIGNAL_EXPIRED": EventKind.TASK_FAILED,
-            "SIGNAL_LOCKED": EventKind.TASK_FAILED,
+            # M5: SIGNAL_LOCKED (a ``@huey.lock_task`` guard is contended)
+            # maps to TASK_REVOKED, a TERMINAL non-failure state. Huey fires
+            # it AFTER SIGNAL_EXECUTING (TASK_STARTED), and if the task does
+            # not retry there is no further signal -- dropping it (as B14 did)
+            # left the task STARTED forever, an invisible ghost. REVOKED
+            # closes the lifecycle WITHOUT inflating the failure rate (mapping
+            # it to TASK_FAILED, as a pre-B14 version did, tripped
+            # failure-threshold alerts on routine lock contention; TASK_REVOKED
+            # is the only mapped non-failure terminal state, so it is what the
+            # brain's event ingestor transitions STARTED -> terminal on).
+            # SIGNAL_RATE_LIMITED stays omitted (huey checks the limit before
+            # SIGNAL_EXECUTING, so it never leaves a STARTED ghost).
+            "SIGNAL_LOCKED": EventKind.TASK_REVOKED,
         }
         mapping = {
             sig: ek
@@ -89,8 +116,17 @@ class HueyEventCapture:
             if (sig := getattr(signals, name, None)) is not None
         }
 
+        # RM1: SIGNAL_LOCKED is terminal (TASK_REVOKED, "did not run") ONLY when
+        # the task will NOT retry (see _locked_event_kind). Decided at fire time
+        # from the live task's remaining retries.
+        locked_sig = getattr(signals, "SIGNAL_LOCKED", None)
         for signal_kind, event_kind in mapping.items():
-            handler = self._make_handler(signal_kind, event_kind)
+            kind: Any = (
+                _locked_event_kind
+                if locked_sig is not None and signal_kind == locked_sig
+                else event_kind
+            )
+            handler = self._make_handler(signal_kind, kind)
             # Huey's signal decorator returns the handler unchanged
             # but registers it on the instance.
             self._huey.signal(signal_kind)(handler)
@@ -105,7 +141,7 @@ class HueyEventCapture:
         so handlers leaked: a connect -> disconnect -> reconnect cycle (which
         ``install`` triggers via ``connect_signals`` calling this first for
         idempotency) ACCUMULATED duplicate handlers -> duplicate events and
-        unbounded growth (Codex fleet-sweep B3).
+        unbounded growth.
         """
         sig = getattr(self._huey, "_signal", None)
         disconnect = getattr(sig, "disconnect", None)
@@ -120,7 +156,14 @@ class HueyEventCapture:
 
         def _handler(_signal: str, task: Any, exc: Exception | None = None) -> None:
             try:
-                evt = capture._build_event(event_kind, task, exc)
+                # RM1: event_kind may be a callable(task) -> EventKind | None for
+                # signals whose terminal-ness depends on the live task.
+                ek = event_kind(task) if callable(event_kind) else event_kind
+                if ek is None:
+                    # huey:44: SIGNAL_LOCKED with retries-left emits nothing here;
+                    # the following SIGNAL_RETRYING is the single TASK_RETRIED.
+                    return
+                evt = capture._build_event(ek, task, exc)
             except Exception:
                 logger.exception("z4j-huey: failed to build event")
                 return
