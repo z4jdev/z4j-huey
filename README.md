@@ -1,12 +1,12 @@
 # z4j-huey
 
-[![PyPI version](https://img.shields.io/pypi/v/z4j-huey.svg?v=1.8.0)](https://pypi.org/project/z4j-huey/)
-[![Python](https://img.shields.io/pypi/pyversions/z4j-huey.svg?v=1.8.0)](https://pypi.org/project/z4j-huey/)
-[![License](https://img.shields.io/pypi/l/z4j-huey.svg?v=1.8.0)](https://github.com/z4jdev/z4j-huey/blob/main/LICENSE)
+[![PyPI version](https://img.shields.io/pypi/v/z4j-huey.svg)](https://pypi.org/project/z4j-huey/)
+[![Python](https://img.shields.io/pypi/pyversions/z4j-huey.svg)](https://pypi.org/project/z4j-huey/)
+[![License](https://img.shields.io/pypi/l/z4j-huey.svg)](https://github.com/z4jdev/z4j-huey/blob/main/LICENSE)
 
 The Huey engine adapter for [z4j](https://z4j.com).
 
-Streams every Huey task lifecycle event from your consumers to the z4j
+Streams supported Huey task lifecycle events from your consumers to the z4j
 brain and accepts operator control actions from the dashboard. Pair
 with z4j-hueyperiodic to surface `@periodic_task` schedules.
 
@@ -16,13 +16,17 @@ with z4j-hueyperiodic to surface `@periodic_task` schedules.
 |---|---|
 | Task lifecycle events | enqueued, started, succeeded, failed, retried, revoked |
 | Task discovery | Huey's in-process task registry |
-| Submit / retry / cancel | direct against the Huey instance |
+| Submit | direct against the Huey instance |
+| Retry | requires both complete operator-supplied replacement args and kwargs because Huey cannot recover the original signature by task id |
+| Cancel | prevents a pending task from starting; Huey cannot interrupt already-running work |
 | Reconcile task | probes Huey's result store; absence reports honest `unknown` |
 
 Not supported (Huey's storage model can't back them faithfully, so
 the adapter declines the capability instead of faking it): bulk
 retry, queue purge, dead-letter requeue, worker restart, rate
 limiting.
+Cancel uses Huey's revoke-by-id primitive. It prevents a pending task from
+starting but cannot stop running work.
 
 ## Compatibility
 
@@ -53,10 +57,11 @@ pip install z4j-bare    z4j-huey z4j-hueyperiodic   # framework-free worker
 
 ## Reliability
 
-- No exception from the adapter ever propagates back into Huey hooks
-  or your task code.
-- Events buffer locally when z4j is unreachable; consumers never
-  block on network I/O.
+- Lifecycle-capture failures are isolated from Huey hooks and task code;
+  capture hooks make no brain network request inline.
+- The in-process event queue and SQLite outbound buffer are bounded. Queue
+  overflow drops new events and buffer pressure evicts oldest rows; both losses
+  are logged.
 
 ## Documentation
 

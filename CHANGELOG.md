@@ -1,5 +1,11 @@
 # Changelog
 
+## 1.9.0 (2026-08-25)
+
+* Pending-task cancellation remains available through Huey's revoke-by-id primitive. It prevents queued work from starting but cannot interrupt work that is already running.
+* Huey 3 remains intentionally capped: its expanded pickled task-message shape cannot be consumed after rollback to Huey 2 while queued work remains, and its new timeout/rate-limit signals need terminal-state coverage before the engine adapter can advertise support.
+* Version bumped as part of the coordinated 1.9.0 fleet release, so every package in a deployment agrees on its peers.
+
 ## 1.8.0 (2026-07-23)
 
 * Its safe retry attestation is now carried on the exact executing session, and package floors require the coordinated 1.8.0 bare/core runtime.

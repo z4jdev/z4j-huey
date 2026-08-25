@@ -6,8 +6,10 @@ any ``huey.api.Huey`` instance. Wires up:
 - Discovery via ``huey._registry`` (the in-process task registry).
 - ``reconcile_task`` via Huey's result store (``get_task`` defers
   to the brain's authoritative row, as in the Celery/RQ adapters).
-- ``retry_task`` via re-enqueue with the original signature.
-- ``cancel_task`` via Huey's revoke API.
+- ``retry_task`` via re-enqueue with operator-supplied arguments and the
+  registered task name. The original redacted signature is not recoverable.
+- ``cancel_task`` via Huey's revoke API. This prevents pending work from
+  starting but cannot interrupt a task that is already running.
 
 Scope: lifecycle events + discovery + per-task actions +
 reconciliation. Bulk operations and restart/rate-limit are not
@@ -51,8 +53,7 @@ class HueyEngineAdapter:
               (``_registry``, ``result_store``, ``pending``,
               ``revoke_by_id``, ``enqueue``).
         redaction: Shared :class:`RedactionEngine`. The agent runtime
-                   passes its own engine in production so per-project
-                   redaction config propagates.
+                   passes its resolved process-level redaction config.
     """
 
     name: str = ENGINE_NAME
@@ -345,9 +346,8 @@ class HueyEngineAdapter:
 
         Huey's API doesn't natively support "re-enqueue an existing
         completed task by id with the same args" - the args are not
-        retained after completion. v1 returns a clean error when no
-        override_args/kwargs are supplied; the brain's REST handler
-        forwards original args from the Task row when it has them.
+        retained after completion. The brain stores redacted task inputs, so
+        both complete operator replacement collections are required.
         """
         # The bare dispatcher smuggles the brain-supplied task_name through
         # override_kwargs["__z4j_task_name__"]. Extract it on a COPY BEFORE
@@ -361,14 +361,20 @@ class HueyEngineAdapter:
             override_kwargs = dict(override_kwargs)
             task_name = override_kwargs.pop("__z4j_task_name__", None)
             if not override_kwargs:
-                override_kwargs = None
+                # A control-key-only dict paired with explicit args represents
+                # the complete empty-kwargs half. Without explicit args it is
+                # only routing metadata and must still fail closed.
+                override_kwargs = {} if override_args is not None else None
 
-        # H1: fail closed when NO override is supplied (the brain stores the
-        # original arguments redacted and cannot replay them). NOTE: the
-        # one-sided-override hardening (RH2) is deferred to the RH1 work, which
-        # removes the __z4j_task_name__ smuggling from override_kwargs; until
-        # then override_kwargs cannot cleanly distinguish "operator sent empty"
-        # from "operator sent nothing" on this control-key channel.
+        if (override_args is None) != (override_kwargs is None):
+            return CommandResult(
+                status="failed",
+                error=(
+                    "huey retry requires both complete override_args and "
+                    "override_kwargs; the missing half cannot be recovered "
+                    "from the brain's redacted task snapshot"
+                ),
+            )
         if override_args is None and override_kwargs is None:
             return CommandResult(
                 status="failed",
@@ -436,10 +442,11 @@ class HueyEngineAdapter:
         )
 
     async def cancel_task(self, task_id: str) -> CommandResult:
-        """Mark the task revoked via Huey's revoke API.
+        """Register Huey's pending-task revocation for ``task_id``.
 
-        Returns success even if the task already finished - desired
-        state (not running) is achieved either way.
+        Huey's ``revoke_by_id`` prevents future execution but cannot interrupt
+        work that is already running. The result states that limitation rather
+        than implying that running work was stopped.
         """
         try:
             self.huey.revoke_by_id(task_id)
@@ -447,7 +454,11 @@ class HueyEngineAdapter:
             return CommandResult(status="failed", error=str(exc))
         return CommandResult(
             status="success",
-            result={"task_id": task_id, "revoked": True},
+            result={
+                "task_id": task_id,
+                "revoked": True,
+                "pending_only": True,
+            },
         )
 
     async def bulk_retry(

@@ -20,6 +20,10 @@ Honest absences (NOT in this set):
 - ``requeue_dead_letter`` - Huey has no DLQ concept.
 - ``restart_worker`` / ``rate_limit`` - Huey consumers expose no
   remote-control channel.
+
+``cancel_task`` is intentionally narrower than adapters with an interrupt
+primitive: Huey's ``revoke_by_id`` prevents pending work from starting but
+cannot stop a task that is already running.
 """
 
 

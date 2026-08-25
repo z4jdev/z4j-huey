@@ -142,6 +142,32 @@ async def test_retry_control_key_only_fails_closed_p1_1(adapter, huey):
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("override_args", "override_kwargs"),
+    [
+        (None, {"value": 3}),
+    ],
+)
+async def test_retry_requires_both_complete_argument_collections(
+    adapter,
+    huey,
+    override_args,
+    override_kwargs,
+):
+    name = _registered_name(huey, ".add")
+    routed_kwargs = dict(override_kwargs or {})
+    routed_kwargs["__z4j_task_name__"] = name
+    result = await adapter.retry_task(
+        "orig-id",
+        override_args=override_args,
+        override_kwargs=routed_kwargs,
+    )
+    assert result.status == "failed"
+    assert "both complete" in (result.error or "")
+    assert huey.dequeue() is None
+
+
+@pytest.mark.asyncio
 async def test_reconcile_distinguishes_success_and_failure(adapter, huey):
     # REGRESSION (fleet-sweep B3): the broken peek_data path always returned
     # "unknown"; get(peek=True) lets reconcile tell success from failure.
@@ -217,10 +243,38 @@ async def test_get_task_defers_to_brain_without_raising(huey_store_none):
 
 
 @pytest.mark.asyncio
-async def test_cancel_task_returns_success(adapter):
-    res = await adapter.cancel_task("some-id")
+async def test_cancel_task_prevents_pending_task_from_running():
+    ran: list[bool] = []
+    huey = MemoryHuey("cancel-pending", immediate=False)
+
+    @huey.task()
+    def record_run():
+        ran.append(True)
+
+    adapter = HueyEngineAdapter(huey=huey)
+    pending = record_run()
+    res = await adapter.cancel_task(pending.id)
+
     assert res.status == "success"
-    assert res.result["revoked"] is True
+    assert res.result == {
+        "task_id": pending.id,
+        "revoked": True,
+        "pending_only": True,
+    }
+
+    huey.execute(huey.dequeue())
+    assert ran == []
+
+
+@pytest.mark.asyncio
+async def test_cancel_task_reports_revoke_failure(adapter, huey, monkeypatch):
+    def revoke_by_id(_task_id):
+        raise RuntimeError("revoke storage unavailable")
+
+    monkeypatch.setattr(huey, "revoke_by_id", revoke_by_id)
+    res = await adapter.cancel_task("some-id")
+    assert res.status == "failed"
+    assert res.error == "revoke storage unavailable"
 
 
 @pytest.mark.asyncio

@@ -1,9 +1,10 @@
 """Huey signal-handler installer + event mapper.
 
-Huey 2.x / 3.x exposes a ``@huey.signal()`` decorator that fires
-on every task lifecycle event. Signal handlers run synchronously
-on the consumer thread, so we marshal events back to the agent's
-asyncio loop via ``loop.call_soon_threadsafe``.
+Huey exposes a ``@huey.signal()`` lifecycle hook. z4j registers the mapped
+signals listed below and marshals their events from the consumer thread to the
+agent's asyncio loop via ``loop.call_soon_threadsafe``. Some retry-related
+signals are intentionally skipped, and the bounded destination queue can drop
+events under pressure.
 
 Mapping (huey.signals.SIGNAL_X → z4j EventKind):
 
@@ -13,15 +14,14 @@ Mapping (huey.signals.SIGNAL_X → z4j EventKind):
 | SIGNAL_SCHEDULED  | TASK_RECEIVED    |
 | SIGNAL_EXECUTING  | TASK_STARTED     |
 | SIGNAL_COMPLETE   | TASK_SUCCEEDED   |
-| SIGNAL_ERROR      | TASK_FAILED      |
+| SIGNAL_ERROR      | TASK_FAILED when no retry remains; otherwise skipped |
 | SIGNAL_RETRYING   | TASK_RETRIED     |
 | SIGNAL_REVOKED    | TASK_REVOKED     |
-| SIGNAL_CANCELED   | TASK_REVOKED     |
+| SIGNAL_CANCELED   | TASK_REVOKED when no retry remains; otherwise skipped |
 | SIGNAL_INTERRUPTED| TASK_FAILED      |
 | SIGNAL_EXPIRED    | TASK_FAILED      |
-| SIGNAL_LOCKED     | (skipped - too noisy at info level) |
-| SIGNAL_RATE_LIMITED | (skipped) |
-| SIGNAL_TIMEOUT    | TASK_FAILED      |
+| SIGNAL_LOCKED     | TASK_REVOKED when no retry remains; otherwise skipped |
+| SIGNAL_TIMEOUT / SIGNAL_RATE_LIMITED | Huey 3 only; unsupported under `<3` cap |
 """
 
 from __future__ import annotations
@@ -54,6 +54,28 @@ def _locked_event_kind(task: Any) -> EventKind | None:
     """
     retries = getattr(task, "retries", 0) or 0
     return None if retries > 0 else EventKind.TASK_REVOKED
+
+
+def _retry_aware_terminal_kind(
+    task: Any,
+    terminal_kind: EventKind,
+) -> EventKind | None:
+    """Let ``SIGNAL_RETRYING`` own a non-terminal failed attempt.
+
+    Huey emits ``SIGNAL_ERROR`` or ``SIGNAL_CANCELED`` first and then emits
+    ``SIGNAL_RETRYING`` with the same task id when retries remain. Emitting the
+    terminal event too makes the brain close the lifecycle before the retry.
+    """
+    retries = getattr(task, "retries", 0) or 0
+    return None if retries > 0 else terminal_kind
+
+
+def _failure_event_kind(task: Any) -> EventKind | None:
+    return _retry_aware_terminal_kind(task, EventKind.TASK_FAILED)
+
+
+def _canceled_event_kind(task: Any) -> EventKind | None:
+    return _retry_aware_terminal_kind(task, EventKind.TASK_REVOKED)
 
 
 class HueyEventCapture:
@@ -106,8 +128,10 @@ class HueyEventCapture:
             # failure-threshold alerts on routine lock contention; TASK_REVOKED
             # is the only mapped non-failure terminal state, so it is what the
             # brain's event ingestor transitions STARTED -> terminal on).
-            # SIGNAL_RATE_LIMITED stays omitted (huey checks the limit before
-            # SIGNAL_EXECUTING, so it never leaves a STARTED ghost).
+            # Huey 3 emits SIGNAL_TIMEOUT / SIGNAL_RATE_LIMITED after
+            # SIGNAL_EXECUTING. They remain unreachable only because the engine
+            # dependency is capped below 3; lifting that cap requires tested,
+            # retry-aware terminal mappings as well as safe queue rollback.
             "SIGNAL_LOCKED": EventKind.TASK_REVOKED,
         }
         mapping = {
@@ -120,12 +144,17 @@ class HueyEventCapture:
         # the task will NOT retry (see _locked_event_kind). Decided at fire time
         # from the live task's remaining retries.
         locked_sig = getattr(signals, "SIGNAL_LOCKED", None)
+        error_sig = getattr(signals, "SIGNAL_ERROR", None)
+        canceled_sig = getattr(signals, "SIGNAL_CANCELED", None)
         for signal_kind, event_kind in mapping.items():
-            kind: Any = (
-                _locked_event_kind
-                if locked_sig is not None and signal_kind == locked_sig
-                else event_kind
-            )
+            if locked_sig is not None and signal_kind == locked_sig:
+                kind: Any = _locked_event_kind
+            elif error_sig is not None and signal_kind == error_sig:
+                kind = _failure_event_kind
+            elif canceled_sig is not None and signal_kind == canceled_sig:
+                kind = _canceled_event_kind
+            else:
+                kind = event_kind
             handler = self._make_handler(signal_kind, kind)
             # Huey's signal decorator returns the handler unchanged
             # but registers it on the instance.
@@ -169,8 +198,10 @@ class HueyEventCapture:
                 return
             try:
                 capture._loop.call_soon_threadsafe(
-                    capture.queue.put_nowait,
+                    capture._enqueue,
                     evt,
+                    signal_kind,
+                    getattr(task, "id", "?"),
                 )
             except RuntimeError:
                 # Loop already closed - drop silently. The host
@@ -179,14 +210,19 @@ class HueyEventCapture:
                     "z4j-huey: event loop closed; dropping %s",
                     signal_kind,
                 )
-            except asyncio.QueueFull:
-                logger.warning(
-                    "z4j-huey: event queue full; dropping %s for %s",
-                    signal_kind,
-                    getattr(task, "id", "?"),
-                )
 
         return _handler
+
+    def _enqueue(self, evt: Event, signal_kind: str, task_id: Any) -> None:
+        """Enqueue on the consumer loop, where ``QueueFull`` is raised."""
+        try:
+            self.queue.put_nowait(evt)
+        except asyncio.QueueFull:
+            logger.warning(
+                "z4j-huey: event queue full; dropping %s for %s",
+                signal_kind,
+                task_id,
+            )
 
     def _build_event(
         self,
@@ -203,14 +239,14 @@ class HueyEventCapture:
         if exc is not None:
             data["exception"] = f"{type(exc).__name__}: {exc}"
         if kind == EventKind.TASK_RECEIVED:
-            # Huey passes the task instance with .args + .kwargs at
-            # this point. Redact via the engine's RedactionEngine.
+            # Huey passes the task instance with .args + .kwargs here.
+            # RedactionEngine exposes one recursive scrub() operation.
             args = getattr(task, "args", ()) or ()
             kwargs = getattr(task, "kwargs", {}) or {}
             if self._redaction is not None:
                 try:
-                    args = self._redaction.redact_args(args)
-                    kwargs = self._redaction.redact_kwargs(kwargs)
+                    args = self._redaction.scrub(list(args))
+                    kwargs = self._redaction.scrub(dict(kwargs))
                 except Exception:
                     args, kwargs = [], {}
             data["args"] = list(args)
