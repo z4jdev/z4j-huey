@@ -1,5 +1,9 @@
 # Changelog
 
+## 1.9.1 (2026-08-26)
+
+* Carried with the coordinated fleet release. No adapter behaviour changed.
+
 ## 1.9.0 (2026-08-25)
 
 * Pending-task cancellation remains available through Huey's revoke-by-id primitive. It prevents queued work from starting but cannot interrupt work that is already running.
