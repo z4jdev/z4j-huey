@@ -1,5 +1,13 @@
 # Changelog
 
+## 1.12.0 (2026-10-03)
+
+* Implement `list_dead_letters` as a fail-closed refusal: Huey has no
+  first-class dead-letter store, so the `list_dead_letters` capability stays
+  absent, the agent dispatcher never reaches the method, and a direct call
+  raises `AdapterError` without touching the broker. This is the same
+  posture as `requeue_dead_letter`.
+
 ## 1.11.0 (2026-09-10)
 
 * Align runtime version metadata and sibling dependency floors with the coordinated 1.11.0 release.

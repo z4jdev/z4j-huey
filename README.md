@@ -34,7 +34,7 @@ starting but cannot stop running work.
 - Storage backends: redis, sqlite, in-memory
 - Python 3.11+
 
-Full per-adapter matrix at <https://z4j.dev/reference/compatibility/>.
+Full per-adapter matrix at <https://docs.z4j.com/reference/compatibility/>.
 
 ## Install
 
@@ -65,7 +65,7 @@ pip install z4j-bare    z4j-huey z4j-hueyperiodic   # framework-free worker
 
 ## Documentation
 
-Full docs at [z4j.dev/engines/huey/](https://z4j.dev/engines/huey/).
+Full docs at [docs.z4j.com/engines/huey/](https://docs.z4j.com/engines/huey/).
 
 ## License
 
@@ -74,7 +74,7 @@ Apache-2.0, see [LICENSE](LICENSE).
 ## Links
 
 - Homepage: https://z4j.com
-- Documentation: https://z4j.dev
+- Documentation: https://docs.z4j.com
 - PyPI: https://pypi.org/project/z4j-huey/
 - Issues: https://github.com/z4jdev/z4j-huey/issues
 - Changelog: [CHANGELOG.md](CHANGELOG.md)

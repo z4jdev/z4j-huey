@@ -24,8 +24,10 @@ import logging
 from collections.abc import AsyncIterator
 from typing import Any
 
+from z4j_core.errors import AdapterError
 from z4j_core.models import (
     CommandResult,
+    DeadLetterPage,
     DiscoveryHints,
     Event,
     Queue,
@@ -489,6 +491,17 @@ class HueyEngineAdapter:
             status="failed",
             error="huey has no dead-letter concept",
         )
+
+    async def list_dead_letters(
+        self,
+        queue: str | None = None,
+        *,
+        limit: int = 100,
+        cursor: str | None = None,
+    ) -> DeadLetterPage:
+        # Not advertised in capabilities(); fails closed for direct callers.
+        del queue, limit, cursor
+        raise AdapterError("huey has no dead-letter concept")
 
     async def rate_limit(
         self,

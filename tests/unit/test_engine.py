@@ -313,3 +313,16 @@ async def test_unsupported_actions_return_clean_failures(adapter):
     assert rl.status == "failed"
     restart = await adapter.restart_worker("w")
     assert restart.status == "failed"
+
+
+@pytest.mark.asyncio
+async def test_list_dead_letters_refused_like_requeue(adapter):
+    # Huey has no dead-letter concept: capability absent, direct call fails
+    # closed with the same explanation requeue_dead_letter gives.
+    from z4j_core.errors import AdapterError
+
+    assert "list_dead_letters" not in adapter.capabilities()
+    requeue = await adapter.requeue_dead_letter("id")
+    assert requeue.status == "failed"
+    with pytest.raises(AdapterError, match="no dead-letter concept"):
+        await adapter.list_dead_letters()
