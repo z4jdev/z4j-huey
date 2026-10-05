@@ -9,10 +9,20 @@ import pytest
 
 pytest.importorskip("huey")
 
+import inspect
+
 from huey import MemoryHuey
+from huey import signals as huey_signals
+from huey.exceptions import CancelExecution
 from z4j_core.models.event import EventKind
 from z4j_huey import HueyEngineAdapter
 from z4j_huey.events import install as install_capture
+
+#: Huey 2.5.3 added SIGNAL_ENQUEUED. Before it an immediately enqueued task has
+#: no "received" event; a task parked in the schedule has one on every Huey.
+HAS_ENQUEUE_SIGNAL = hasattr(huey_signals, "SIGNAL_ENQUEUED")
+#: Huey 2.4.4 let a task raise ``CancelExecution(retry=...)`` itself.
+HAS_IN_TASK_CANCEL = "retry" in inspect.signature(CancelExecution.__init__).parameters
 
 
 @pytest.fixture
@@ -57,7 +67,7 @@ async def test_signal_handler_emits_complete_event(huey, add_task):
             kinds.append(evt.kind)
         assert kinds, "no events captured"
         assert EventKind.TASK_SUCCEEDED in kinds
-        assert EventKind.TASK_RECEIVED in kinds
+        assert (EventKind.TASK_RECEIVED in kinds) == HAS_ENQUEUE_SIGNAL
     finally:
         capture.uninstall()
 
@@ -173,40 +183,40 @@ async def test_transient_failure_emits_retry_not_terminal_failure():
     assert kinds[-1] == EventKind.TASK_SUCCEEDED
 
 
-@pytest.mark.asyncio
-async def test_retrying_cancel_emits_retry_not_terminal_revoke():
-    from huey.exceptions import CancelExecution
+if HAS_IN_TASK_CANCEL:
 
-    huey = MemoryHuey("cancel-retry-events", immediate=True)
-    attempts = 0
+    @pytest.mark.asyncio
+    async def test_retrying_cancel_emits_retry_not_terminal_revoke():
+        huey = MemoryHuey("cancel-retry-events", immediate=True)
+        attempts = 0
 
-    @huey.task(retries=0)
-    def retrying_cancel():
-        nonlocal attempts
-        attempts += 1
-        if attempts == 1:
-            raise CancelExecution(retry=True)
-        return "ok"
+        @huey.task(retries=0)
+        def retrying_cancel():
+            nonlocal attempts
+            attempts += 1
+            if attempts == 1:
+                raise CancelExecution(retry=True)
+            return "ok"
 
-    queue: asyncio.Queue = asyncio.Queue(maxsize=100)
-    capture = install_capture(
-        huey=huey,
-        queue=queue,
-        loop=asyncio.get_running_loop(),
-    )
-    try:
-        retrying_cancel()
-        await asyncio.sleep(0.01)
-        kinds = []
-        while not queue.empty():
-            kinds.append(queue.get_nowait().kind)
-    finally:
-        capture.uninstall()
+        queue: asyncio.Queue = asyncio.Queue(maxsize=100)
+        capture = install_capture(
+            huey=huey,
+            queue=queue,
+            loop=asyncio.get_running_loop(),
+        )
+        try:
+            retrying_cancel()
+            await asyncio.sleep(0.01)
+            kinds = []
+            while not queue.empty():
+                kinds.append(queue.get_nowait().kind)
+        finally:
+            capture.uninstall()
 
-    assert attempts == 2
-    assert kinds.count(EventKind.TASK_RETRIED) == 1
-    assert EventKind.TASK_REVOKED not in kinds
-    assert kinds[-1] == EventKind.TASK_SUCCEEDED
+        assert attempts == 2
+        assert kinds.count(EventKind.TASK_RETRIED) == 1
+        assert EventKind.TASK_REVOKED not in kinds
+        assert kinds[-1] == EventKind.TASK_SUCCEEDED
 
 
 @pytest.mark.asyncio
@@ -254,7 +264,14 @@ async def test_received_event_scrubs_secret_without_dropping_benign_args():
         redaction=RedactionEngine(RedactionConfig()),
     )
     try:
-        payload(42, note="keep", password="hunter2")
+        # Scheduled an hour out, so the task is parked rather than run and the
+        # "received" event exists on every Huey, including the releases that
+        # have no enqueue signal.
+        payload.schedule(
+            args=(42,),
+            kwargs={"note": "keep", "password": "hunter2"},
+            delay=3600,
+        )
         await asyncio.sleep(0.01)
         received = None
         while not queue.empty():
@@ -271,22 +288,124 @@ async def test_received_event_scrubs_secret_without_dropping_benign_args():
     assert received.data["kwargs"]["password"] != "hunter2"
 
 
-def test_locked_event_kind_retries_vs_terminal_rm1() -> None:
-    """RM1 + huey:44: SIGNAL_LOCKED emits NOTHING (None) when the task will retry
-    -- huey re-enqueues and fires SIGNAL_RETRYING (TASK_RETRIED) itself, so
-    emitting TASK_RETRIED here too would double-count the retry. With no retries
-    left it is the terminal TASK_REVOKED (closing the STARTED ghost). A static
-    SIGNAL_LOCKED -> TASK_REVOKED mapping would instead emit a post-terminal
-    revoked before the retry."""
+def _capture_for(huey):
+    from z4j_huey.events.capture import HueyEventCapture
+
+    loop = asyncio.new_event_loop()
+    loop.close()
+    return HueyEventCapture(queue=asyncio.Queue(), loop=loop, huey=huey)
+
+
+def test_the_signal_table_is_the_reviewed_mapping() -> None:
+    """Changing what a Huey signal means to the brain is a deliberate edit here."""
+    from z4j_huey.events.capture import SIGNAL_RULES
+
+    assert {name: (rule.kind, rule.ends_attempt) for name, rule in SIGNAL_RULES.items()} == {
+        "SIGNAL_ENQUEUED": (EventKind.TASK_RECEIVED, False),
+        "SIGNAL_SCHEDULED": (EventKind.TASK_RECEIVED, False),
+        "SIGNAL_EXECUTING": (EventKind.TASK_STARTED, False),
+        "SIGNAL_COMPLETE": (EventKind.TASK_SUCCEEDED, False),
+        "SIGNAL_ERROR": (EventKind.TASK_FAILED, True),
+        "SIGNAL_RETRYING": (EventKind.TASK_RETRIED, False),
+        "SIGNAL_REVOKED": (EventKind.TASK_REVOKED, False),
+        "SIGNAL_CANCELED": (EventKind.TASK_REVOKED, True),
+        "SIGNAL_INTERRUPTED": (EventKind.TASK_FAILED, False),
+        "SIGNAL_EXPIRED": (EventKind.TASK_FAILED, False),
+        "SIGNAL_LOCKED": (EventKind.TASK_REVOKED, True),
+        "SIGNAL_TIMEOUT": (EventKind.TASK_FAILED, True),
+        "SIGNAL_RATE_LIMITED": (EventKind.TASK_REVOKED, True),
+    }
+    assert {name: rule.reason for name, rule in SIGNAL_RULES.items() if rule.reason} == {
+        "SIGNAL_TIMEOUT": "timeout",
+        "SIGNAL_RATE_LIMITED": "rate_limited",
+    }
+
+
+def test_an_attempt_ending_signal_is_terminal_only_when_no_retry_follows() -> None:
+    """RM1 + huey:44: an attempt-ending signal emits NOTHING (None) when the task
+    will retry -- huey re-enqueues and fires SIGNAL_RETRYING (TASK_RETRIED)
+    itself, so a terminal event here would close the lifecycle before the retry
+    and a TASK_RETRIED here would double-count it. With no retries left it is
+    the terminal event that closes the STARTED task. The same rule serves the
+    Huey 2 signals and the two Huey 3 added."""
     from types import SimpleNamespace
 
-    from z4j_huey.events.capture import _locked_event_kind
+    from z4j_huey.events.capture import SIGNAL_RULES
 
-    # Retries remain -> emit nothing (SIGNAL_RETRYING owns the single retry).
-    assert _locked_event_kind(SimpleNamespace(retries=2)) is None
-    assert _locked_event_kind(SimpleNamespace(retries=1)) is None
-    # No retries -> terminal revoked.
-    assert _locked_event_kind(SimpleNamespace(retries=0)) == EventKind.TASK_REVOKED
-    # A missing / None retries attribute is treated as terminal.
-    assert _locked_event_kind(SimpleNamespace(retries=None)) == EventKind.TASK_REVOKED
-    assert _locked_event_kind(SimpleNamespace()) == EventKind.TASK_REVOKED
+    capture = _capture_for(MemoryHuey("rule-test"))
+    ending = {name: rule for name, rule in SIGNAL_RULES.items() if rule.ends_attempt}
+    assert set(ending) == {
+        "SIGNAL_ERROR",
+        "SIGNAL_CANCELED",
+        "SIGNAL_LOCKED",
+        "SIGNAL_TIMEOUT",
+        "SIGNAL_RATE_LIMITED",
+    }
+    for name, rule in ending.items():
+        # Retries remain -> emit nothing (SIGNAL_RETRYING owns the single retry).
+        assert capture._event_kind(name, rule, SimpleNamespace(retries=2)) is None, name
+        assert capture._event_kind(name, rule, SimpleNamespace(retries=1)) is None, name
+        # No retries -> the terminal kind.
+        assert capture._event_kind(name, rule, SimpleNamespace(retries=0)) == rule.kind, name
+        # A missing / None retries attribute is treated as terminal.
+        assert capture._event_kind(name, rule, SimpleNamespace(retries=None)) == rule.kind, name
+        assert capture._event_kind(name, rule, SimpleNamespace()) == rule.kind, name
+
+    # Every other signal maps unconditionally, whatever the retry counter says.
+    for name, rule in SIGNAL_RULES.items():
+        if not rule.ends_attempt:
+            assert capture._event_kind(name, rule, SimpleNamespace(retries=5)) == rule.kind, name
+
+
+def test_a_cancel_raised_by_a_pre_execute_hook_is_recognised_by_its_traceback() -> None:
+    from huey.exceptions import CancelExecution
+    from z4j_huey.events.capture import _canceled_by_pre_execute_hook
+
+    huey = MemoryHuey("hook-test")
+
+    @huey.pre_execute()
+    def veto(task):
+        raise CancelExecution
+
+    try:
+        huey._run_pre_execute(object())
+    except CancelExecution:
+        assert _canceled_by_pre_execute_hook(huey) is True
+
+    # The same exception raised by the task body did not pass the hook runner.
+    def task_body():
+        raise CancelExecution
+
+    try:
+        task_body()
+    except CancelExecution:
+        assert _canceled_by_pre_execute_hook(huey) is False
+
+    # No exception being handled, or a Huey without the hook runner: False,
+    # which leaves the retry counter in charge.
+    assert _canceled_by_pre_execute_hook(huey) is False
+    assert _canceled_by_pre_execute_hook(object()) is False
+
+
+@pytest.mark.asyncio
+async def test_handlers_accept_arguments_a_future_signal_might_pass(huey):
+    """Huey 2 lets a receiver's TypeError escape into its execute path."""
+    from huey import signals
+
+    queue: asyncio.Queue = asyncio.Queue(maxsize=10)
+    capture = install_capture(huey=huey, queue=queue, loop=asyncio.get_running_loop())
+    try:
+        task = type("probe", (), {"id": "t1", "name": "probe", "retries": 0})()
+        huey._emit(signals.SIGNAL_ERROR, task, ValueError("boom"), "extra", detail=1)
+        huey._emit(signals.SIGNAL_COMPLETE, task, "extra")
+        await asyncio.sleep(0.01)
+        events = [queue.get_nowait() for _ in range(queue.qsize())]
+    finally:
+        capture.uninstall()
+
+    assert [event.kind for event in events] == [
+        EventKind.TASK_FAILED,
+        EventKind.TASK_SUCCEEDED,
+    ]
+    assert events[0].data["exception"] == "ValueError: boom"
+    assert "reason" not in events[0].data

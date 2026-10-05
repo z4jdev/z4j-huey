@@ -297,20 +297,9 @@ class HueyEngineAdapter:
              and returns a ``Result`` wrapper.
           3. Use ``task_instance.id`` as the engine-native id.
         """
-        registry = getattr(self.huey, "_registry", None)
-        callable_obj = None
-        if registry is not None:
-            callable_obj = getattr(registry, "_registry", {}).get(name)
+        callable_obj, refusal = _resolve_task_entry(self.huey, name)
         if callable_obj is None:
-            return CommandResult(
-                status="failed",
-                error=f"unknown huey task {name!r}",
-            )
-        if not _is_huey_task_entry(callable_obj):
-            return CommandResult(
-                status="failed",
-                error=f"registry entry for {name!r} is not a Huey task",
-            )
+            return CommandResult(status="failed", error=refusal)
         try:
             init_kwargs: dict[str, Any] = {
                 "args": tuple(args),
@@ -390,12 +379,11 @@ class HueyEngineAdapter:
         # Look up the original task callable by name. Without a name
         # we can't enqueue. The brain's retry path forwards
         # ``parameters['task_name']`` for engines (like Huey) where
-        # the callable lookup is name-based, not id-based.
-        registry = getattr(self.huey, "_registry", None)
-        callable_obj = None
-        if task_name and registry is not None:
-            callable_obj = getattr(registry, "_registry", {}).get(task_name)
-        if callable_obj is None:
+        # the callable lookup is name-based, not id-based. That name is
+        # the one the task's lifecycle events carried, which is Huey's
+        # bare task name and not the registry key (see
+        # ``_resolve_task_entry``).
+        if not task_name:
             return CommandResult(
                 status="failed",
                 error=(
@@ -403,17 +391,13 @@ class HueyEngineAdapter:
                     "override_kwargs to look up the registered callable"
                 ),
             )
-        # Defense-in-depth: make sure what came back from
-        # the registry is actually a Huey-decorated task, not some
-        # stray attribute or third-party patch. A future Huey internal
-        # change or a buggy plugin that injects non-task entries
-        # would otherwise become an arbitrary-callable invocation
-        # path for brain operators.
-        if not _is_huey_task_entry(callable_obj):
-            return CommandResult(
-                status="failed",
-                error=(f"registry entry for {task_name!r} is not a Huey task (refusing to invoke)"),
-            )
+        # The resolver also refuses a registry entry that is not a Huey task
+        # (defense-in-depth: a future Huey internal change or a buggy plugin
+        # that injects non-task entries would otherwise become an
+        # arbitrary-callable invocation path for brain operators).
+        callable_obj, refusal = _resolve_task_entry(self.huey, str(task_name))
+        if callable_obj is None:
+            return CommandResult(status="failed", error=refusal)
 
         # Mirror submit_task: the registry stores the Task SUBCLASS, so
         # calling ``callable_obj(*args, **kwargs)`` merely CONSTRUCTS a Task
@@ -529,23 +513,63 @@ class HueyEngineAdapter:
         return set(DEFAULT_CAPABILITIES)
 
 
+def _resolve_task_entry(huey: Any, name: str) -> tuple[Any | None, str | None]:
+    """Find the registered task for a name: ``(entry, None)`` or ``(None, refusal)``.
+
+    Huey keys its registry by ``module.ClassName``, and that key is the name
+    discovery reports. A task instance's own ``name`` is the bare class name,
+    and that is what lifecycle events carry, so it is the name on the brain's
+    task rows and in the retry command the brain builds from them. Both must
+    resolve, or the retry of any task the brain learned about from its events
+    cannot find its callable.
+
+    The exact registry key wins. Otherwise a bare name resolves only when
+    exactly one registered task carries it: two tasks sharing a bare name in
+    different modules are refused with a message rather than guessed between.
+    An entry that is not a Huey task is refused as well, so nothing but a
+    decorated task is ever instantiated for a brain-supplied name.
+    """
+    registry = getattr(huey, "_registry", None)
+    entries = getattr(registry, "_registry", None) if registry is not None else None
+    if not isinstance(entries, dict):
+        entries = {}
+    entry = entries.get(name)
+    if entry is None:
+        matches = sorted(
+            key
+            for key, candidate in entries.items()
+            if getattr(candidate, "__name__", None) == name
+        )
+        if len(matches) > 1:
+            return None, (
+                f"huey task name {name!r} is ambiguous: registered as "
+                f"{', '.join(matches)}; use the full registered name"
+            )
+        if not matches:
+            return None, f"unknown huey task {name!r}"
+        entry = entries[matches[0]]
+    if not _is_huey_task_entry(entry):
+        return None, f"registry entry for {name!r} is not a Huey task (refusing to invoke)"
+    return entry, None
+
+
 def _is_huey_task_entry(obj: Any) -> bool:
     """Defense-in-depth: confirm a registry entry is a Huey task.
 
-    Huey 3.x stores **subclasses of ``huey.api.Task``** in
-    ``_registry._registry`` (so the entries are *classes*, not
-    instances). Huey 2.x stored ``TaskWrapper`` *instances*. Accept
-    either to remain version-portable.
+    Every Huey this adapter runs on (2.4 through 3.x) stores **subclasses
+    of ``huey.api.Task``** in ``_registry._registry``, so the entries are
+    *classes*, not instances. A ``TaskWrapper`` *instance* is accepted as
+    well in case a storage layout stores the decorator's return value.
     """
     try:
         from huey.api import Task as _HueyTask
     except ImportError:  # pragma: no cover
         return True  # huey not installed → can't gate; trust caller
 
-    # 3.x path: class subclass of Task
+    # The measured shape on Huey 2 and 3: a class derived from Task.
     if isinstance(obj, type) and issubclass(obj, _HueyTask):
         return True
-    # 2.x path: instance of TaskWrapper
+    # The decorator's return value, should a registry ever hold it.
     try:
         from huey.api import TaskWrapper as _TaskWrapper
 

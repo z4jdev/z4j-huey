@@ -1,6 +1,6 @@
 [project]
 name = "z4j-huey"
-version = "1.12.0"
+version = "1.12.1"
 description = "z4j Huey queue engine adapter (Apache 2.0)"
 readme = "README.md"
 requires-python = ">=3.11"
@@ -26,16 +26,31 @@ dependencies = [
     # entry point, so a standalone `pip install` must pull the runtime
     # rather than rely on a co-installed framework adapter (fleet-sweep B2).
     "z4j-bare>=1.12.0,<2",
-    # Huey compatibility policy: operator-chosen primary, wide range.
-    # Adapter is duck-typed against huey.api.Task / TaskWrapper plus
-    # the @huey.signal decorator. @huey.signal landed in 2.0;
-    # SIGNAL_CANCELED / SIGNAL_INTERRUPTED require 2.4+. Huey 3 expands
-    # the pickled registry.Message from 12 to 15 fields: 3.x reads queued
-    # 2.x work, but a 2.6 rollback raises TypeError on work enqueued by 3.x.
-    # Huey 3 also adds timeout/rate-limit signals which must be mapped without
-    # creating terminal/retry double events. Keep ``<3`` until both the wire
-    # rollback and signal lifecycle have executable compatibility gates.
-    "huey>=2.4,<3",
+    # Huey: a floor and no upper bound. The range is held by tests, not by
+    # the resolver. The gate installs huey==2.4.0 and huey==3.4.0 into clean
+    # environments (scripts/ci-local.sh, the Huey block of the adapterfloors
+    # lane) and runs this package's whole suite on each, as well as on the
+    # locked release. That suite drives a real consumer through every
+    # lifecycle path and asserts the exact event sequence, on Redis where the
+    # lane has one (tests/integration/test_real_engine.py).
+    #
+    # One build serves both majors because the adapter is duck-typed against
+    # huey.api.Task and the @huey.signal decorator and resolves every signal
+    # by name. Huey 3's SIGNAL_TIMEOUT and SIGNAL_RATE_LIMITED are mapped
+    # (events/capture.py); on Huey 2 they do not exist and are not registered.
+    #
+    # Measured on the older end: Huey emits no enqueue signal before 2.5.3, so
+    # there a task's first event is "started" and its arguments are not
+    # captured; a task cannot raise CancelExecution itself before 2.4.4.
+    #
+    # Measured across the majors (tests/integration/test_wire_across_majors.py):
+    # Huey 3 reads work Huey 2 enqueued; Huey 2 cannot read work Huey 3
+    # enqueued (the pickled registry.Message grew from 12 to 15 fields) and
+    # drops it. That is Huey's own wire. The adapter enqueues only through the
+    # application's Huey instance and reads only the result store, which
+    # crosses both ways; the README tells operators to drain before a
+    # downgrade.
+    "huey>=2.4",
 ]
 
 [project.scripts]

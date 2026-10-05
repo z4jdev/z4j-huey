@@ -121,6 +121,76 @@ async def test_retry_task_actually_enqueues_broker_item(adapter, huey):
 
 
 @pytest.mark.asyncio
+async def test_retry_resolves_the_bare_name_task_events_carry(adapter, huey):
+    # The brain builds a retry from the task row, whose name is the one the
+    # task's lifecycle events carried: Huey's bare task name ("add"), not the
+    # registry key discovery reports ("<module>.add"). Before this resolved,
+    # every retry issued from the brain failed to find its callable.
+    assert "add" not in huey._registry._registry
+    res = await adapter.retry_task(
+        "orig-id",
+        override_args=(3, 4),
+        override_kwargs={"__z4j_task_name__": "add"},
+    )
+    assert res.status == "success", res.error
+    queued = huey.dequeue()
+    assert queued is not None
+    assert (queued.name, queued.args, queued.kwargs) == ("add", (3, 4), {})
+    assert queued.id == res.result["new_task_id"]
+
+
+@pytest.mark.asyncio
+async def test_retry_refuses_an_ambiguous_or_unknown_bare_name(adapter, huey):
+    def _other_module_add(x, y):
+        return x - y
+
+    _other_module_add.__module__ = "another.module"
+    _other_module_add.__name__ = "add"
+    huey.task()(_other_module_add)
+    assert sum(1 for key in huey._registry._registry if key.endswith(".add")) == 2
+
+    ambiguous = await adapter.retry_task(
+        "orig-id",
+        override_args=(3, 4),
+        override_kwargs={"__z4j_task_name__": "add"},
+    )
+    assert ambiguous.status == "failed"
+    assert "ambiguous" in (ambiguous.error or "")
+    assert "another.module.add" in (ambiguous.error or "")
+
+    unknown = await adapter.retry_task(
+        "orig-id",
+        override_args=(3, 4),
+        override_kwargs={"__z4j_task_name__": "no_such_task"},
+    )
+    assert unknown.status == "failed"
+    assert "unknown huey task 'no_such_task'" in (unknown.error or "")
+
+    submitted = await adapter.submit_task("add", args=(3, 4))
+    assert submitted.status == "failed"
+    assert "ambiguous" in (submitted.error or "")
+    assert huey.dequeue() is None
+
+    # The full registered name still selects exactly one of them.
+    exact = await adapter.retry_task(
+        "orig-id",
+        override_args=(3, 4),
+        override_kwargs={"__z4j_task_name__": "another.module.add"},
+    )
+    assert exact.status == "success", exact.error
+    assert huey.dequeue() is not None
+
+
+@pytest.mark.asyncio
+async def test_submit_resolves_a_unique_bare_name(adapter, huey):
+    res = await adapter.submit_task("add", args=(1, 2))
+    assert res.status == "success", res.error
+    queued = huey.dequeue()
+    assert queued is not None
+    assert queued.id == res.result["task_id"]
+
+
+@pytest.mark.asyncio
 async def test_retry_control_key_only_fails_closed_p1_1(adapter, huey):
     # P1-1 contract -- the EXACT behavior the adapter's safe_retry_by_reference
     # attestation vouches for: a by-reference retry whose only override_kwargs

@@ -15,6 +15,7 @@ with z4j-hueyperiodic to surface `@periodic_task` schedules.
 | Capability | Notes |
 |---|---|
 | Task lifecycle events | enqueued, started, succeeded, failed, retried, revoked |
+| Timeouts and rate limits (Huey 3) | a timeout that is not retried is reported as failed, a rate limit that is not retried as revoked; either one followed by a retry is reported as the retry alone |
 | Task discovery | Huey's in-process task registry |
 | Submit | direct against the Huey instance |
 | Retry | requires both complete operator-supplied replacement args and kwargs because Huey cannot recover the original signature by task id |
@@ -30,11 +31,35 @@ starting but cannot stop running work.
 
 ## Compatibility
 
-- Huey 2.4+ and <3 (capped below the Huey 3.0 breaking-major)
+- Huey 2.4 and later, with no upper bound: Huey 2 and Huey 3 are both
+  supported. The package's suite runs a real Huey consumer on Huey 2.4.0 and
+  on Huey 3.4.0 and asserts the exact sequence of events for every lifecycle
+  path on each: one terminal event per task, and never a terminal event and a
+  retry for the same attempt.
+- Huey older than 2.5.3 has no enqueue signal. On those releases a task first
+  appears when it starts, and its arguments are not captured.
 - Storage backends: redis, sqlite, in-memory
 - Python 3.11+
 
 Full per-adapter matrix at <https://docs.z4j.com/reference/compatibility/>.
+
+### Changing the Huey major
+
+Upgrading Huey from 2 to 3 needs nothing from the adapter: a Huey 3 consumer
+reads the work a Huey 2 process enqueued.
+
+Downgrading Huey from 3 to 2 loses queued work unless you drain first. Huey 3
+writes a wider queue message than Huey 2 can read, so a Huey 2 consumer raises
+`TypeError` on every task a Huey 3 process enqueued and the task is gone; a
+scheduled task that has come due is dropped the same way. Before downgrading
+Huey, stop enqueueing and let the queue and the schedule empty. Run one Huey
+major in every process that shares a queue, including the process that hosts
+the z4j agent.
+
+This is Huey's own queue format, and z4j does not change it in either
+direction: a retry or a schedule fire is enqueued through your Huey instance
+in that Huey's format, and the adapter reads task state from the result store,
+which both majors read from each other.
 
 ## Install
 

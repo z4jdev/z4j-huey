@@ -1,5 +1,21 @@
 # Changelog
 
+## 1.12.1 (2026-10-05)
+
+* Huey 3 is supported beside Huey 2 and the requirement is `huey>=2.4` with no
+  upper bound. Huey 3's timeout signal is a `task.failed` with `reason:
+  "timeout"`, its rate-limit signal a `task.revoked` with `reason:
+  "rate_limited"`; when Huey retries either, its retrying signal is the single
+  `task.retried`.
+* Fixed: a retry issued from the brain never found its task (events carry the
+  bare name, the lookup used the registry key); retry and submit resolve the
+  exact key, then a unique bare name, and refuse an ambiguous one.
+* Fixed: a task cancelled in a pre-execute hook stayed started for ever when
+  it declared retries; it is closed as `task.revoked`.
+* Real-consumer tests assert the exact event sequence per attempt on Huey
+  2.4.0, 2.6.0 and 3.4.0. Changing the Huey major is one-way on the wire:
+  drain the queue and the schedule before downgrading Huey.
+
 ## 1.12.0 (2026-10-03)
 
 * Implement `list_dead_letters` as a fail-closed refusal: Huey has no
