@@ -22,10 +22,11 @@ with z4j-hueyperiodic to surface `@periodic_task` schedules.
 | Cancel | prevents a pending task from starting; Huey cannot interrupt already-running work |
 | Reconcile task | probes Huey's result store; absence reports honest `unknown` |
 
-Not supported (Huey's storage model can't back them faithfully, so
-the adapter declines the capability instead of faking it): bulk
-retry, queue purge, dead-letter requeue, worker restart, rate
-limiting.
+Not supported (Huey offers no faithful primitive for them, so the adapter
+declines the capability instead of faking it): bulk retry and queue purge
+(Huey's storage cannot select completed jobs by filter or purge a single
+queue), dead-letter requeue (Huey has no dead-letter store), worker restart
+and rate limiting (Huey consumers expose no remote-control channel).
 Cancel uses Huey's revoke-by-id primitive. It prevents a pending task from
 starting but cannot stop running work.
 
@@ -94,7 +95,7 @@ Full docs at [docs.z4j.com/engines/huey/](https://docs.z4j.com/engines/huey/).
 
 ## License
 
-Apache-2.0, see [LICENSE](LICENSE).
+Apache-2.0, see [LICENSE](https://github.com/z4jdev/z4j-huey/blob/main/LICENSE).
 
 ## Links
 
@@ -102,5 +103,5 @@ Apache-2.0, see [LICENSE](LICENSE).
 - Documentation: https://docs.z4j.com
 - PyPI: https://pypi.org/project/z4j-huey/
 - Issues: https://github.com/z4jdev/z4j-huey/issues
-- Changelog: [CHANGELOG.md](CHANGELOG.md)
-- Security: security@z4j.com (see [SECURITY.md](SECURITY.md))
+- Changelog: [CHANGELOG.md](https://github.com/z4jdev/z4j-huey/blob/main/CHANGELOG.md)
+- Security: security@z4j.com (see [SECURITY.md](https://github.com/z4jdev/z4j-huey/blob/main/SECURITY.md))

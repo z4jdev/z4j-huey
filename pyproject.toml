@@ -1,6 +1,6 @@
 [project]
 name = "z4j-huey"
-version = "1.12.1"
+version = "1.13.0"
 description = "z4j Huey queue engine adapter (Apache 2.0)"
 readme = "README.md"
 requires-python = ">=3.11"
@@ -21,11 +21,11 @@ classifiers = [
     "Typing :: Typed",
 ]
 dependencies = [
-    "z4j-core>=1.12.0,<2",
+    "z4j-core>=1.13.0,<2",
     # The console script (z4j-<engine>) imports z4j_bare.cli at its
     # entry point, so a standalone `pip install` must pull the runtime
     # rather than rely on a co-installed framework adapter (fleet-sweep B2).
-    "z4j-bare>=1.12.0,<2",
+    "z4j-bare>=1.13.0,<2",
     # Huey: a floor and no upper bound. The range is held by tests, not by
     # the resolver. The gate installs huey==2.4.0 and huey==3.4.0 into clean
     # environments (scripts/ci-local.sh, the Huey block of the adapterfloors

@@ -14,7 +14,8 @@ policy, and published advisories are maintained in the
 ## Security-critical surface
 
 This adapter runs inside Huey consumers with their storage access. An
-authenticated brain can submit and retry with replacement inputs through the
+authenticated brain can submit, retry with replacement inputs, and revoke
+pending tasks (Huey `revoke_by_id`, which cannot stop running work) through the
 advertised controls. Registry lookup, argument validation, enqueue calls,
 result probing, and Huey signal mapping are
 package-specific security surfaces; transport, redaction, and authorization

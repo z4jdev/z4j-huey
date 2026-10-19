@@ -1,5 +1,9 @@
 # Changelog
 
+## 1.13.0 (2026-10-19)
+
+- Align package version and sibling dependency floors with the coordinated 1.13.0 release. No additional adapter behavior changes in this wave.
+
 ## 1.12.1 (2026-10-05)
 
 * Huey 3 is supported beside Huey 2 and the requirement is `huey>=2.4` with no
