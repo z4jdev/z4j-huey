@@ -201,65 +201,33 @@ class HueyEngineAdapter:
         the pre-fix code here raised ``ValidationError`` whenever a
         result existed and, worse, treated a stored None (from
         ``Huey(store_none=True)``) as "no result" via the ambiguous
-        ``huey.get(id, peek=True)`` probe. State probes
-        belong to :meth:`reconcile_task`, which resolves that
-        ambiguity at the storage layer.
+        ``huey.get(id, peek=True)`` probe. The agent reads
+        no stored results at all (see :meth:`reconcile_task`).
         """
         return None
 
     async def reconcile_task(self, task_id: str) -> CommandResult:
-        """Probe Huey's result store for the authoritative state.
+        """Answer ``unknown``: the agent does not read stored results.
 
-        Returns a CommandResult whose ``result`` carries
-        ``engine_state`` ∈ {success, failure, unknown}. Key PRESENCE
-        maps to ``"success"`` / ``"failure"`` based on whether the
-        stored value is an exception; key ABSENCE proves nothing (the
-        task may be pending, started, its result already consumed by
-        the app, TTL-evicted, or a ``store_none=False`` success that
-        returned None) so absence maps to ``"unknown"`` and the brain
-        leaves its own snapshot alone.
+        Huey keeps a finished task's value, or its error record, in the
+        result store encoded with the instance's serializer, and every
+        serializer Huey ships (plain or signed, compressed or not) ends in
+        a pickle load. Telling success from failure means decoding that
+        value, so the agent never reads it. Key absence proved nothing
+        either (pending, started, consumed by the app, evicted, or a
+        ``store_none=False`` success that returned None).
+
+        ``unknown`` is the protocol's leave-state-alone answer (see
+        ``z4j_core.protocols.queue_engine.QueueEngineAdapter``): the brain
+        keeps the state it has from the task's events.
         """
-        # Probe the STORAGE layer, not ``huey.get(id, peek=True)``: get()
-        # collapses key-absence and a stored None into the same ``None``
-        # return, so with ``Huey(store_none=True)`` a task that SUCCEEDED
-        # returning None reconciled as non-terminal forever (audit;
-        # the earlier get(peek=True) form was itself the fleet-sweep B3
-        # fix for the phantom ``self.huey.peek_data`` AttributeError).
-        # ``huey.get_raw(id, peek=True)`` is ``storage.peek_data(id)`` -
-        # stable across 2.x/3.x - and returns the ``EmptyData`` sentinel
-        # on key absence vs serialized bytes for ANY stored value
-        # (including None), without consuming the result.
-        from huey.api import Error
-        from huey.constants import EmptyData
-
-        try:
-            raw = self.huey.get_raw(task_id, peek=True)
-            value = None if raw is EmptyData else self.huey.serializer.deserialize(raw)
-        except Exception:
-            # Storage unreachable or payload undeserializable - either way
-            # the backend cannot prove state.
-            raw, value = EmptyData, None
-
-        if raw is EmptyData:
-            # Absence != pending: reporting "pending" here would make the
-            # brain rewrite a possibly-terminal task row, while "unknown"
-            # is the protocol's leave-state-alone answer (see
-            # ``z4j_core.protocols.queue_engine.QueueEngineAdapter``).
-            engine_state, exception = "unknown", None
-        elif isinstance(value, Error):
-            engine_state = "failure"
-            meta = getattr(value, "metadata", None) or {}
-            exception = str(meta.get("error")) if meta.get("error") else "task failed"
-        else:
-            engine_state, exception = "success", None
-
         return CommandResult(
             status="success",
             result={
                 "task_id": task_id,
-                "engine_state": engine_state,
+                "engine_state": "unknown",
                 "finished_at": None,
-                "exception": exception,
+                "exception": None,
             },
         )
 

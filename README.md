@@ -4,7 +4,7 @@
 [![Python](https://img.shields.io/pypi/pyversions/z4j-huey.svg)](https://pypi.org/project/z4j-huey/)
 [![License](https://img.shields.io/pypi/l/z4j-huey.svg)](https://github.com/z4jdev/z4j-huey/blob/main/LICENSE)
 
-The Huey engine adapter for [z4j](https://z4j.com).
+The Huey engine adapter for [z4j](https://z4j.dev).
 
 Streams supported Huey task lifecycle events from your consumers to the z4j
 brain and accepts operator control actions from the dashboard. Pair
@@ -20,7 +20,7 @@ with z4j-hueyperiodic to surface `@periodic_task` schedules.
 | Submit | direct against the Huey instance |
 | Retry | requires both complete operator-supplied replacement args and kwargs because Huey cannot recover the original signature by task id |
 | Cancel | prevents a pending task from starting; Huey cannot interrupt already-running work |
-| Reconcile task | probes Huey's result store; absence reports honest `unknown` |
+| Reconcile task | answers `unknown`, so the brain keeps the state it has from the task's events: Huey encodes stored results with a pickle-based serializer, and the agent never decodes them |
 
 Not supported (Huey offers no faithful primitive for them, so the adapter
 declines the capability instead of faking it): bulk retry and queue purge
@@ -42,7 +42,7 @@ starting but cannot stop running work.
 - Storage backends: redis, sqlite, in-memory
 - Python 3.11+
 
-Full per-adapter matrix at <https://docs.z4j.com/reference/compatibility/>.
+Full per-adapter matrix at <https://z4j.dev/docs/reference/compatibility/>.
 
 ### Changing the Huey major
 
@@ -59,8 +59,8 @@ the z4j agent.
 
 This is Huey's own queue format, and z4j does not change it in either
 direction: a retry or a schedule fire is enqueued through your Huey instance
-in that Huey's format, and the adapter reads task state from the result store,
-which both majors read from each other.
+in that Huey's format. The adapter does not read the result store, which both
+majors read from each other.
 
 ## Install
 
@@ -91,7 +91,7 @@ pip install z4j-bare    z4j-huey z4j-hueyperiodic   # framework-free worker
 
 ## Documentation
 
-Full docs at [docs.z4j.com/engines/huey/](https://docs.z4j.com/engines/huey/).
+Full docs at [z4j.dev/docs/engines/huey/](https://z4j.dev/docs/engines/huey/).
 
 ## License
 
@@ -99,8 +99,8 @@ Apache-2.0, see [LICENSE](https://github.com/z4jdev/z4j-huey/blob/main/LICENSE).
 
 ## Links
 
-- Homepage: https://z4j.com
-- Documentation: https://docs.z4j.com
+- Homepage: https://z4j.dev
+- Documentation: https://z4j.dev/docs/
 - PyPI: https://pypi.org/project/z4j-huey/
 - Issues: https://github.com/z4jdev/z4j-huey/issues
 - Changelog: [CHANGELOG.md](https://github.com/z4jdev/z4j-huey/blob/main/CHANGELOG.md)

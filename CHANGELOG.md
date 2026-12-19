@@ -1,5 +1,13 @@
 # Changelog
 
+## 1.13.1 (2026-12-18)
+
+- Security: reconciliation no longer reads stored task results, so it answers
+  `unknown` and the brain keeps the state it has from the task's events. A task
+  whose completion event never arrived stays in its last reported state instead
+  of being settled from the result store. To check such a task, read its result
+  with your own Huey instance, for example `huey.result(task_id, preserve=True)`.
+
 ## 1.13.0 (2026-10-19)
 
 - Align package version and sibling dependency floors with the coordinated 1.13.0 release. No additional adapter behavior changes in this wave.

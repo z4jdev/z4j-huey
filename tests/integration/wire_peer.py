@@ -84,6 +84,9 @@ def _read(huey: Any, adapter: HueyEngineAdapter, written: dict[str, Any]) -> dic
     except Exception as exc:
         schedule = {"error": f"{type(exc).__name__}: {exc}"}
 
+    stored = {
+        key: bool(huey.storage.has_data_for_key(written[key])) for key in ("succeeded", "failed")
+    }
     reconciled = {
         key: asyncio.run(adapter.reconcile_task(written[key])).result["engine_state"]
         for key in ("succeeded", "failed")
@@ -93,6 +96,7 @@ def _read(huey: Any, adapter: HueyEngineAdapter, written: dict[str, Any]) -> dic
         "left_in_queue": huey.pending_count(),
         "schedule": schedule,
         "left_in_schedule": huey.scheduled_count(),
+        "stored": stored,
         "reconciled": reconciled,
     }
     huey.flush()  # leave the shared storage as it was found

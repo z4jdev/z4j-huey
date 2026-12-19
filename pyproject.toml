@@ -1,6 +1,6 @@
 [project]
 name = "z4j-huey"
-version = "1.13.0"
+version = "1.13.1"
 description = "z4j Huey queue engine adapter (Apache 2.0)"
 readme = "README.md"
 requires-python = ">=3.11"
@@ -63,8 +63,8 @@ z4j-huey = "z4j_huey.cli:main"
 
 [project.urls]
 Changelog = "https://github.com/z4jdev/z4j-huey/blob/main/CHANGELOG.md"
-Documentation = "https://docs.z4j.com"
-Homepage = "https://z4j.com"
+Documentation = "https://z4j.dev/docs/"
+Homepage = "https://z4j.dev"
 Issues = "https://github.com/z4jdev/z4j-huey/issues"
 Source = "https://github.com/z4jdev/z4j-huey"
 

@@ -297,8 +297,9 @@ async def test_a_task_that_exhausts_its_retries(rig: Rig) -> None:
     _assert_one_terminal(rig, result.id)
     assert rig.only(result.id, FAILED).data["exception"] == "RuntimeError: attempt 3 fails"
 
+    # The agent does not decode stored results; state comes from events.
     reconciled = await rig.adapter.reconcile_task(result.id)
-    assert reconciled.result["engine_state"] == "failure"
+    assert reconciled.result["engine_state"] == "unknown"
 
 
 @pytest.mark.asyncio
@@ -620,8 +621,9 @@ if HAS_TIMEOUT_SIGNAL:
         assert failed.data["exception"] == "TaskTimeout: timeout 0.05s"
         assert failed.data["reason"] == "timeout"
 
+        # The agent does not decode stored results; state comes from events.
         reconciled = await rig.adapter.reconcile_task(result.id)
-        assert reconciled.result["engine_state"] == "failure"
+        assert reconciled.result["engine_state"] == "unknown"
 
     @pytest.mark.asyncio
     async def test_a_timeout_with_a_retry_left_is_retried_then_succeeds(rig: Rig) -> None:
@@ -968,5 +970,6 @@ async def test_schedule_fire_enqueues_by_the_discovered_name(
     assert rig.lifecycle(task_id) == [*ON_ENQUEUE, STARTED, SUCCEEDED]
     assert rig.huey.result(task_id, preserve=True) == "monday.csv"
 
+    # The agent does not decode stored results; state comes from events.
     reconciled = await commands.send("reconcile_task", {"task_id": task_id})
-    assert reconciled["result"]["engine_state"] == "success"
+    assert reconciled["result"]["engine_state"] == "unknown"

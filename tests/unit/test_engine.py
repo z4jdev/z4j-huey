@@ -238,16 +238,22 @@ async def test_retry_requires_both_complete_argument_collections(
 
 
 @pytest.mark.asyncio
-async def test_reconcile_distinguishes_success_and_failure(adapter, huey):
-    # REGRESSION (fleet-sweep B3): the broken peek_data path always returned
-    # "unknown"; get(peek=True) lets reconcile tell success from failure.
+async def test_reconcile_answers_unknown_for_finished_tasks(adapter, huey):
+    # The agent does not decode stored results, so neither a success nor a
+    # failure can be read back from the result store: both answer
+    # "unknown" and the brain keeps the state the task's events gave it.
     add_name = _registered_name(huey, ".add")
     r = await adapter.submit_task(add_name, args=(2, 3))
     tid = r.result["task_id"]
     huey.execute(huey.dequeue())  # run -> stores result
     rec = await adapter.reconcile_task(tid)
-    assert rec.result["engine_state"] == "success"
-    assert rec.result["exception"] is None
+    assert rec.status == "success"
+    assert rec.result == {
+        "task_id": tid,
+        "engine_state": "unknown",
+        "finished_at": None,
+        "exception": None,
+    }
 
     boom_name = _registered_name(huey, ".boom")
     r2 = await adapter.submit_task(boom_name)
@@ -255,34 +261,14 @@ async def test_reconcile_distinguishes_success_and_failure(adapter, huey):
     with contextlib.suppress(Exception):
         huey.execute(huey.dequeue())  # raises + stores an Error result
     rec2 = await adapter.reconcile_task(tid2)
-    assert rec2.result["engine_state"] == "failure"
-    assert rec2.result["exception"]  # carries the error text
+    assert rec2.result["engine_state"] == "unknown"
+    assert rec2.result["exception"] is None
 
 
 @pytest.mark.asyncio
-async def test_reconcile_stored_none_is_success(huey_store_none):
-    # REGRESSION: with store_none=True a task that SUCCEEDS
-    # returning None writes a real result-store entry, but get(peek=True)
-    # returns None for it - indistinguishable from key absence - so
-    # reconcile reported the task non-terminal forever. The storage-layer
-    # probe (get_raw / EmptyData) sees the stored None as presence.
-    adapter = HueyEngineAdapter(huey=huey_store_none)
-    name = _registered_name(huey_store_none, ".noop")
-    res = await adapter.submit_task(name)
-    tid = res.result["task_id"]
-    huey_store_none.execute(huey_store_none.dequeue())  # run -> stores None
-    # Preflight: the result KEY really exists (holding a serialized None).
-    assert huey_store_none.storage.has_data_for_key(tid)
-    rec = await adapter.reconcile_task(tid)
-    assert rec.status == "success"
-    assert rec.result["engine_state"] == "success"
-    assert rec.result["exception"] is None
-
-
-@pytest.mark.asyncio
-async def test_reconcile_probe_does_not_consume_result(huey_store_none):
-    # The probe must stay non-consuming: a second reconcile (and the app's
-    # own later result read) must still see the stored value.
+async def test_reconcile_leaves_stored_results_in_place(huey_store_none):
+    # Nothing is read or consumed: the app's own later result read still
+    # sees the stored value.
     adapter = HueyEngineAdapter(huey=huey_store_none)
     name = _registered_name(huey_store_none, ".noop")
     res = await adapter.submit_task(name)
@@ -290,9 +276,8 @@ async def test_reconcile_probe_does_not_consume_result(huey_store_none):
     huey_store_none.execute(huey_store_none.dequeue())
     first = await adapter.reconcile_task(tid)
     second = await adapter.reconcile_task(tid)
-    assert first.result["engine_state"] == "success"
-    assert second.result["engine_state"] == "success"
-    # The result key survives both probes.
+    assert first.result["engine_state"] == "unknown"
+    assert second.result["engine_state"] == "unknown"
     assert huey_store_none.storage.has_data_for_key(tid)
 
 

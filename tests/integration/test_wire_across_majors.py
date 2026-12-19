@@ -89,8 +89,10 @@ if PEER_PYTHON:
         )
 
         # The result store crosses in both directions: a value and an error
-        # written by one major reconcile under the other.
-        assert read["reconciled"] == {"succeeded": "success", "failed": "failure"}
+        # written by one major are present under the other. The agent never
+        # decodes them, so reconciliation answers "unknown" for both.
+        assert read["stored"] == {"succeeded": True, "failed": True}
+        assert read["reconciled"] == {"succeeded": "unknown", "failed": "unknown"}
 
         # Nothing is ever left half-read: the queue and the schedule are empty
         # either way, which is what makes the downgrade direction a loss.
